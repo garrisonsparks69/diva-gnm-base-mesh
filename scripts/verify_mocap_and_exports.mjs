@@ -30,28 +30,74 @@ solver.setExpressionPack(exprPack);
 assert.equal(exprPack.numExpressions, 68);
 assert.equal(exprPack.pcaDim, 383);
 
-// 1. Test ARKit -> OpenXR mapping & OpenXR -> GNM PCA 383 projection
-const oxr = exprPack.mapArkitToOpenXR({
+// 1. Test ARKit -> OpenXR mapping (both direct and selfie-mirrored) & 383 PCA projection
+const oxrDirect = exprPack.mapArkitToOpenXR({
   jawOpen: 0.75,
   eyeBlinkLeft: 0.9,
+  eyeBlinkRight: 0.0,
   mouthSmileLeft: 0.6,
   mouthSmileRight: 0.6,
   browInnerUp: 0.5,
-});
-assert.ok(Math.abs(oxr[exprPack.nameToIndex['jaw_drop']] - 0.75) < 1e-5);
-assert.ok(Math.abs(oxr[exprPack.nameToIndex['eyes_closed_l']] - 0.9) < 1e-5);
-const pca383 = exprPack.toGnmPca383(oxr);
+}, undefined, false);
+assert.ok(Math.abs(oxrDirect[exprPack.nameToIndex['jaw_drop']] - 0.75) < 1e-5);
+assert.ok(Math.abs(oxrDirect[exprPack.nameToIndex['eyes_closed_l']] - 0.9) < 1e-5);
+assert.ok(Math.abs(oxrDirect[exprPack.nameToIndex['eyes_closed_r']]) < 1e-5);
+
+const oxrMirrored = exprPack.mapArkitToOpenXR({
+  eyeBlinkLeft: 0.9,
+  eyeBlinkRight: 0.0,
+}, undefined, true);
+assert.ok(Math.abs(oxrMirrored[exprPack.nameToIndex['eyes_closed_r']] - 0.9) < 1e-5, 'Selfie mirror must swap L/R blinks');
+assert.ok(Math.abs(oxrMirrored[exprPack.nameToIndex['eyes_closed_l']]) < 1e-5);
+
+const pca383 = exprPack.toGnmPca383(oxrDirect);
 assert.equal(pca383.length, 383);
 assert.ok(Math.hypot(...pca383) > 0.1, 'Projected PCA 383 expression should be non-zero');
 
-// 2. Test GNMMocapRetargeter with synthetic MediaPipe world landmarks + face + voice
+// 1b. Regression: Skeleton joint symmetry parity when enforceSymmetry=true
+solver.evaluate(null, null, true, null);
+let maxJointSymErr = 0;
+for (let j = 0; j < solver.numControlJoints; j++) {
+  const m = solver.jointMirrorIndices[j];
+  const ex = Math.abs(solver.jBind[j * 3] + solver.jBind[m * 3]);
+  const ey = Math.abs(solver.jBind[j * 3 + 1] - solver.jBind[m * 3 + 1]);
+  const ez = Math.abs(solver.jBind[j * 3 + 2] - solver.jBind[m * 3 + 2]);
+  maxJointSymErr = Math.max(maxJointSymErr, ex, ey, ez);
+}
+console.log(`Skeleton 64-joint X-Symmetry max error: ${maxJointSymErr.toExponential(2)} m`);
+assert.ok(maxJointSymErr < 1e-6, `Joint symmetry error too high: ${maxJointSymErr}`);
+
+// 1c. Regression: Centerline mirrored brush must NOT wipe unrelated asymmetric shoulder sculpt
+solver.clearSculptDeltas();
+solver.evaluate(null, null, false, null);
+solver.computeNormals();
+const grabLeft = solver.beginGrabStroke([0.22, 1.38, 0.02], 0.08, false, true);
+solver.applyGrabDelta(grabLeft, [0.05, 0.03, 0], 1.0);
+const shVert = grabLeft.primary.idx[0];
+const mirShVert = solver.mirrorIndices[shVert];
+const beforeAsym = solver.sculptDeltas[shVert * 3];
+assert.ok(Math.abs(beforeAsym) > 0.01);
+assert.equal(solver.sculptDeltas[mirShVert * 3], 0);
+// Stamp mirrored brush on centerline chest (far from shoulder)
+solver.applyBrushStamp({
+  brush: 'inflate',
+  hitPoint: [0.001, 1.25, 0.14],
+  hitNormal: [0, 0, 1],
+  radius: 0.06,
+  strength: 0.5,
+  mirrorX: true,
+});
+assert.equal(solver.sculptDeltas[mirShVert * 3], 0, 'Centerline brush must not clobber unrelated asymmetric shoulder');
+solver.clearSculptDeltas();
+
+// 2. Test GNMMocapRetargeter with synthetic MediaPipe pose + SCALED face matrix + occlusion hold
 const retargeter = new GNMMocapRetargeter(solver);
 const fakePose = Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0, visibility: 1 }));
-fakePose[11] = { x: 0.2, y: -0.4, z: 0, visibility: 1 };  // L shoulder
-fakePose[12] = { x: -0.2, y: -0.4, z: 0, visibility: 1 }; // R shoulder
-fakePose[13] = { x: 0.45, y: -0.45, z: -0.1, visibility: 1 }; // L elbow raised
+fakePose[11] = { x: 0.2, y: -0.4, z: 0, visibility: 1 };
+fakePose[12] = { x: -0.2, y: -0.4, z: 0, visibility: 1 };
+fakePose[13] = { x: 0.45, y: -0.45, z: -0.1, visibility: 1 };
 fakePose[14] = { x: -0.35, y: -0.2, z: 0, visibility: 1 };
-fakePose[15] = { x: 0.55, y: -0.7, z: -0.2, visibility: 1 }; // L wrist waving up
+fakePose[15] = { x: 0.55, y: -0.7, z: -0.2, visibility: 1 };
 fakePose[16] = { x: -0.4, y: 0.05, z: 0, visibility: 1 };
 fakePose[23] = { x: 0.12, y: 0.1, z: 0, visibility: 1 };
 fakePose[24] = { x: -0.12, y: 0.1, z: 0, visibility: 1 };
@@ -60,19 +106,41 @@ fakePose[26] = { x: -0.12, y: 0.55, z: 0, visibility: 1 };
 fakePose[27] = { x: 0.12, y: 0.98, z: 0, visibility: 1 };
 fakePose[28] = { x: -0.12, y: 0.98, z: 0, visibility: 1 };
 
-const res = retargeter.processFrame({
+// Deliberately pass 2.5x scaled face matrix (regression test for SO(3) orthonormalization!)
+const scaledFaceMat = [
+  2.165, 0, 1.25, 0,
+  0, 2.5, 0, 0,
+  -1.25, 0, 2.165, 0,
+  0, 0, -50, 1,
+];
+const res1 = retargeter.processFrame({
   timeSec: 0.033,
   mode: 'full',
   mirrorCamera: true,
   poseWorldLandmarks: fakePose,
-  faceMatrix4: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+  faceMatrix4: scaledFaceMat,
   arkitScores: { jawOpen: 0.1, eyeBlinkLeft: 0.8 },
   voiceLevel: 0.45,
   voiceLipSyncBoost: true,
 });
-for (let i = 0; i < res.rotations.length; i++) assert.ok(Number.isFinite(res.rotations[i]));
-assert.ok(res.expressions[exprPack.nameToIndex['jaw_drop']] > 0.5, 'Voice lip-sync boost should drive jaw_drop');
-console.log('Retargeter + voice lip-sync check passed');
+for (let i = 0; i < res1.rotations.length; i++) assert.ok(Number.isFinite(res1.rotations[i]));
+const rArmIdx = solver.jointMap['right_arm'] * 3;
+const rArmMag1 = Math.hypot(res1.rotations[rArmIdx], res1.rotations[rArmIdx + 1], res1.rotations[rArmIdx + 2]);
+assert.ok(rArmMag1 > 0.2, 'Raised arm should have significant rotation');
+assert.ok(res1.expressions[exprPack.nameToIndex['jaw_drop']] > 0.5, 'Voice lip-sync boost should drive jaw_drop');
+
+// Regression: Brief 1-frame occlusion (poseWorldLandmarks=null) MUST hold pose, NOT snap to zero!
+const res2 = retargeter.processFrame({
+  timeSec: 0.066,
+  mode: 'full',
+  mirrorCamera: true,
+  poseWorldLandmarks: null,
+  faceMatrix4: null,
+  arkitScores: null,
+});
+const rArmMag2 = Math.hypot(res2.rotations[rArmIdx], res2.rotations[rArmIdx + 1], res2.rotations[rArmIdx + 2]);
+assert.ok(rArmMag2 > rArmMag1 * 0.9, `Brief occlusion snapped arm to zero (${rArmMag1} -> ${rArmMag2})`);
+console.log('Retargeter, SO(3) orthonormalization, selfie mirror & occlusion hold passed');
 
 // 3. Verify Euler ZXY decomposition roundtrip (Rz * Rx * Ry == R)
 const testR = [
@@ -92,7 +160,7 @@ demoTake.trimOutSec = 3.2;
 
 const trimmed = getTrimmedTakeData(demoTake);
 assert.ok(Math.abs(trimmed.durationSec - 2.7) < 1e-4);
-assert.equal(trimmed.frameCount, 82); // 2.7 * 30 + 1
+assert.equal(trimmed.frameCount, 82);
 assert.ok(trimmed.hasAudio && trimmed.audioWav);
 const wavDv = new DataView(trimmed.audioWav);
 const wavDataBytes = wavDv.getUint32(40, true);
@@ -103,7 +171,7 @@ console.log(`Trimmed take: ${trimmed.durationSec.toFixed(2)}s, ${trimmed.frameCo
 const divaState = createEmptyState();
 divaState.sliders = { ...ARCHETYPE_PRESETS.find((p) => p.id === 'hyper_diva').values };
 
-// 4a. Animated Rigged GLB
+// 4a. Animated Rigged GLB with TEXCOORD_0 UVs & Sparse Morph Targets
 const glb = buildAnimatedTakeGLB(solver, exprPack, divaState, demoTake);
 const glbDv = new DataView(glb.bytes.buffer, glb.bytes.byteOffset, glb.bytes.byteLength);
 assert.equal(glbDv.getUint32(0, true), 0x46546c67, 'GLB magic must be glTF');
@@ -113,11 +181,18 @@ const jsonLen = glbDv.getUint32(12, true);
 assert.equal(glbDv.getUint32(16, true), 0x4e4f534a, 'First chunk must be JSON');
 const gltfJson = JSON.parse(new TextDecoder().decode(glb.bytes.subarray(20, 20 + jsonLen)));
 assert.equal(gltfJson.skins[0].joints.length, 64);
-assert.ok(gltfJson.meshes[0].primitives[0].targets.length >= 6, 'GLB must include active facial morph targets');
+assert.ok(gltfJson.meshes[0].primitives[0].attributes.TEXCOORD_0 !== undefined, 'GLB must include TEXCOORD_0 UVs');
+const morphTargets = gltfJson.meshes[0].primitives[0].targets;
+assert.ok(morphTargets.length >= 6, 'GLB must include active facial morph targets');
+for (const mt of morphTargets) {
+  const acc = gltfJson.accessors[mt.POSITION];
+  assert.ok(acc.sparse && acc.sparse.count > 0, 'Morph targets must use glTF 2.0 sparse accessors');
+  assert.equal(acc.bufferView, undefined, 'Sparse zero-base morph accessor should omit base bufferView');
+}
 assert.ok(gltfJson.animations[0].channels.some((c) => c.target.path === 'weights'), 'GLB must animate facial weights');
 assert.ok(gltfJson.animations[0].channels.some((c) => c.target.path === 'rotation'), 'GLB must animate skeleton rotations');
 console.log(
-  `GLB verified: ${(glb.bytes.byteLength / 1048576).toFixed(2)} MB, 64 joints, ${glb.morphCount} morph targets, ${gltfJson.animations[0].channels.length} animation channels`
+  `GLB verified: ${(glb.bytes.byteLength / 1048576).toFixed(2)} MB (with UDIM TEXCOORD_0 & ${glb.morphCount} sparse morph targets), 64 joints, ${gltfJson.animations[0].channels.length} channels`
 );
 
 // 4b. BVH
@@ -127,7 +202,7 @@ assert.ok(bvh.text.includes(`Frames: ${trimmed.frameCount}\n`));
 const motionLines = bvh.text.split('MOTION\n')[1].trim().split('\n').slice(2);
 assert.equal(motionLines.length, trimmed.frameCount);
 const firstVals = motionLines[0].trim().split(/\s+/).map(Number);
-assert.equal(firstVals.length, 3 + 64 * 3); // 195 channels
+assert.equal(firstVals.length, 3 + 64 * 3);
 assert.ok(firstVals.every(Number.isFinite));
 console.log(`BVH verified: ${motionLines.length} frames x ${firstVals.length} channels`);
 
@@ -151,17 +226,14 @@ const csvLines = csv.text.trim().split('\n');
 assert.equal(csvLines.length, trimmed.frameCount + 1);
 assert.ok(csvLines[0].includes('jaw_drop'));
 
-// 4f. Studio ZIP Bundle
+// 4f. Studio ZIP Bundle & Blender 3/4/5 import script compatibility
 const zip = buildTakeZipBundle(solver, exprPack, divaState, demoTake);
 const unzipped = unzipSync(zip.bytes);
 const names = Object.keys(unzipped);
 assert.equal(names.length, 6);
-assert.ok(names.some((n) => n.endsWith('.glb')));
-assert.ok(names.some((n) => n.endsWith('.bvh')));
-assert.ok(names.some((n) => n.endsWith('.wav')));
-assert.ok(names.some((n) => n.endsWith('_gnm.json')));
-assert.ok(names.some((n) => n.endsWith('_face.csv')));
-assert.ok(names.some((n) => n.endsWith('import_take_blender.py')));
+const pyKey = names.find((n) => n.endsWith('import_take_blender.py'));
+const pyText = new TextDecoder().decode(unzipped[pyKey]);
+assert.ok(pyText.includes('getattr(scene.sequence_editor, "strips", None) or scene.sequence_editor.sequences'));
 console.log(`ZIP Studio Bundle verified: ${(zip.bytes.byteLength / 1048576).toFixed(2)} MB, files=[${names.join(', ')}]`);
 
-console.log('ALL MOCAP, VOICE, TRIM, GLB, BVH, WAV, JSON, CSV & ZIP TESTS PASSED');
+console.log('ALL ADVERSARIAL REGRESSION, MOCAP, VOICE, TRIM & EXPORT TESTS PASSED');

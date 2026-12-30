@@ -74,7 +74,7 @@ function safeSlug(name) {
 }
 
 // ============================================================================
-// 1. Animated Rigged glTF 2.0 Binary (.GLB)
+// 1. Animated Rigged glTF 2.0 Binary (.GLB) with UVs & Sparse Morph Targets
 // ============================================================================
 export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
   const take = getTrimmedTakeData(rawTake);
@@ -84,25 +84,24 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
   solver.evaluate(packedIdentity, null, state.symmetry, regions, null, null);
   solver.computeNormals();
 
-  const V = solver.numVertices;
+  const origV = solver.numVertices;
   const J = solver.numControlJoints;
   const N = take.frameCount;
 
-  const bindPositions = new Float32Array(solver.vBind);
-  const bindNormals = new Float32Array(solver.vNorm);
+  const origPositions = solver.vBind;
+  const origNormals = solver.vNorm;
   const bindJoints = new Float64Array(solver.jBind);
-  const triangles = new Uint32Array(solver.triangles);
 
-  // Build per-vertex skinning weights collapsed cleanly onto the 64 control joints (top 4)
-  const joints0 = new Uint8Array(V * 4);
-  const weights0 = new Float32Array(V * 4);
+  // Collapse 88-joint weights cleanly onto 64 control joints (top 4 normalized) per original vertex
+  const origJ0 = new Uint8Array(origV * 4);
+  const origW0 = new Float32Array(origV * 4);
   const ctrlMap = solver.rigCtrlIdx;
   const sj = solver.sparseJoints;
   const sw = solver.sparseWeights;
   const accumJ = new Int32Array(5);
   const accumW = new Float32Array(5);
 
-  for (let v = 0; v < V; v++) {
+  for (let v = 0; v < origV; v++) {
     let count = 0;
     const v5 = v * 5;
     for (let k = 0; k < 5; k++) {
@@ -116,7 +115,6 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
       if (found >= 0) accumW[found] += w;
       else { accumJ[count] = cj; accumW[count] = w; count++; }
     }
-    // Sort descending & keep top 4 normalized
     for (let i = 0; i < count; i++) {
       for (let j = i + 1; j < count; j++) {
         if (accumW[j] > accumW[i]) {
@@ -131,13 +129,79 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     const inv = sum > 1e-8 ? 1 / sum : 1;
     const v4 = v * 4;
     for (let k = 0; k < keep; k++) {
-      joints0[v4 + k] = accumJ[k];
-      weights0[v4 + k] = accumW[k] * inv;
+      origJ0[v4 + k] = accumJ[k];
+      origW0[v4 + k] = accumW[k] * inv;
     }
     if (keep === 0) {
-      joints0[v4] = 0;
-      weights0[v4] = 1;
+      origJ0[v4] = 0;
+      origW0[v4] = 1;
     }
+  }
+
+  // Build seam-split glTF vertex buffers so TEXCOORD_0 has exact GNM UDIM UVs with zero seam stretch
+  const pairToGltf = new Map();
+  const gltfOrigVert = [];
+  const gltfUvIdx = [];
+  const origToGltf = Array.from({ length: origV }, () => []);
+  const quads = solver.quads;
+  const quadUvIdx = solver.quadUvIndices;
+  const numQuads = solver.numQuads;
+  const triangles = new Uint32Array(numQuads * 6);
+
+  const getGltfVert = (vi, ui) => {
+    const key = (vi << 16) | ui;
+    let gi = pairToGltf.get(key);
+    if (gi === undefined) {
+      gi = gltfOrigVert.length;
+      pairToGltf.set(key, gi);
+      gltfOrigVert.push(vi);
+      gltfUvIdx.push(ui);
+      origToGltf[vi].push(gi);
+    }
+    return gi;
+  };
+
+  for (let q = 0; q < numQuads; q++) {
+    const q4 = q * 4;
+    const g0 = getGltfVert(quads[q4], quadUvIdx[q4]);
+    const g1 = getGltfVert(quads[q4 + 1], quadUvIdx[q4 + 1]);
+    const g2 = getGltfVert(quads[q4 + 2], quadUvIdx[q4 + 2]);
+    const g3 = getGltfVert(quads[q4 + 3], quadUvIdx[q4 + 3]);
+    const t6 = q * 6;
+    triangles[t6]     = g0;
+    triangles[t6 + 1] = g1;
+    triangles[t6 + 2] = g2;
+    triangles[t6 + 3] = g0;
+    triangles[t6 + 4] = g2;
+    triangles[t6 + 5] = g3;
+  }
+
+  const V = gltfOrigVert.length;
+  const bindPositions = new Float32Array(V * 3);
+  const bindNormals = new Float32Array(V * 3);
+  const texcoords0 = new Float32Array(V * 2);
+  const joints0 = new Uint8Array(V * 4);
+  const weights0 = new Float32Array(V * 4);
+  const uvCoords = solver.uvCoords;
+
+  for (let g = 0; g < V; g++) {
+    const v = gltfOrigVert[g];
+    const u = gltfUvIdx[g];
+    const g3 = g * 3, v3 = v * 3;
+    bindPositions[g3]     = origPositions[v3];
+    bindPositions[g3 + 1] = origPositions[v3 + 1];
+    bindPositions[g3 + 2] = origPositions[v3 + 2];
+    bindNormals[g3]       = origNormals[v3];
+    bindNormals[g3 + 1]   = origNormals[v3 + 1];
+    bindNormals[g3 + 2]   = origNormals[v3 + 2];
+    // glTF 2.0 UV origin is top-left (V flipped vs OBJ/Mari bottom-left)
+    texcoords0[g * 2]     = uvCoords[u * 2];
+    texcoords0[g * 2 + 1] = 1.0 - uvCoords[u * 2 + 1];
+    const g4 = g * 4, v4 = v * 4;
+    joints0[g4]     = origJ0[v4];     joints0[g4 + 1] = origJ0[v4 + 1];
+    joints0[g4 + 2] = origJ0[v4 + 2]; joints0[g4 + 3] = origJ0[v4 + 3];
+    weights0[g4]     = origW0[v4];     weights0[g4 + 1] = origW0[v4 + 1];
+    weights0[g4 + 2] = origW0[v4 + 2]; weights0[g4 + 3] = origW0[v4 + 3];
   }
 
   // Compute inverse bind matrices (64 x mat4 column-major)
@@ -150,7 +214,7 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     invBindMats[o + 14] = -bindJoints[j * 3 + 2];
   }
 
-  // Select active facial expression morph targets used in this take (keeps GLB lean & fast!)
+  // Select active facial expression morph targets used in this take
   const activeExprIndices = [];
   if (exprPack) {
     const E = exprPack.numExpressions;
@@ -190,9 +254,9 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     return idx;
   };
 
-  const computeMinMaxVec3 = (arr) => {
-    const min = [Infinity, Infinity, Infinity];
-    const max = [-Infinity, -Infinity, -Infinity];
+  const computeMinMaxVec3 = (arr, includeZero = false) => {
+    const min = includeZero ? [0, 0, 0] : [Infinity, Infinity, Infinity];
+    const max = includeZero ? [0, 0, 0] : [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < arr.length; i += 3) {
       if (arr[i] < min[0]) min[0] = arr[i];
       if (arr[i + 1] < min[1]) min[1] = arr[i + 1];
@@ -220,6 +284,8 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
   const accPos = addAccessor(bvPos, 5126, V, 'VEC3', computeMinMaxVec3(bindPositions));
   const bvNorm = addBufferView(bindNormals, 34962);
   const accNorm = addAccessor(bvNorm, 5126, V, 'VEC3');
+  const bvUv = addBufferView(texcoords0, 34962);
+  const accUv = addAccessor(bvUv, 5126, V, 'VEC2');
   const bvJ0 = addBufferView(joints0, 34962);
   const accJ0 = addAccessor(bvJ0, 5121, V, 'VEC4');
   const bvW0 = addBufferView(weights0, 34962);
@@ -229,23 +295,53 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
   const bvIBM = addBufferView(invBindMats);
   const accIBM = addAccessor(bvIBM, 5126, J, 'MAT4');
 
-  // Morph targets (glTF 2.0 dense POSITION delta accessors for active facial shapes)
+  // Core glTF 2.0 SPARSE Morph Targets (12x smaller & lower mobile RAM vs dense!)
   const targets = [];
   const targetNames = [];
   for (const k of activeExprIndices) {
     const sh = exprPack.shapes[k];
-    const dense = new Float32Array(V * 3);
     const sc = sh.scale * headScaleFactor;
+    const pairs = [];
     for (let i = 0; i < sh.count; i++) {
-      const v3 = sh.indices[i] * 3;
+      const origVi = sh.indices[i];
       const d3 = i * 3;
-      dense[v3]     = sh.deltas[d3] * sc;
-      dense[v3 + 1] = sh.deltas[d3 + 1] * sc;
-      dense[v3 + 2] = sh.deltas[d3 + 2] * sc;
+      const dx = sh.deltas[d3] * sc;
+      const dy = sh.deltas[d3 + 1] * sc;
+      const dz = sh.deltas[d3 + 2] * sc;
+      const mapped = origToGltf[origVi];
+      for (let m = 0; m < mapped.length; m++) {
+        pairs.push([mapped[m], dx, dy, dz]);
+      }
     }
-    const bvT = addBufferView(dense, 34962);
-    const accT = addAccessor(bvT, 5126, V, 'VEC3', computeMinMaxVec3(dense));
-    targets.push({ POSITION: accT });
+    if (pairs.length === 0) continue;
+    // glTF 2.0 spec requires sparse indices to be strictly increasing
+    pairs.sort((a, b) => a[0] - b[0]);
+    const spCount = pairs.length;
+    const spIdx = new Uint32Array(spCount);
+    const spVals = new Float32Array(spCount * 3);
+    for (let i = 0; i < spCount; i++) {
+      spIdx[i] = pairs[i][0];
+      spVals[i * 3]     = pairs[i][1];
+      spVals[i * 3 + 1] = pairs[i][2];
+      spVals[i * 3 + 2] = pairs[i][3];
+    }
+    const bvSpIdx = addBufferView(spIdx);
+    const bvSpVal = addBufferView(spVals);
+    const minMax = computeMinMaxVec3(spVals, true);
+    const accIdxSparse = accessors.length;
+    accessors.push({
+      componentType: 5126,
+      count: V,
+      type: 'VEC3',
+      min: minMax.min,
+      max: minMax.max,
+      sparse: {
+        count: spCount,
+        indices: { bufferView: bvSpIdx, componentType: 5125 },
+        values: { bufferView: bvSpVal },
+      },
+    });
+    targets.push({ POSITION: accIdxSparse });
     targetNames.push(sh.name);
   }
 
@@ -258,13 +354,11 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     if (p >= 0 && p < J) childrenMap[p].push(j + 1);
   }
 
-  // Node 0: character root
   nodes.push({
     name: safeSlug(take.name),
-    children: [1, J + 1], // hips joint + skinned mesh
+    children: [1, J + 1],
   });
 
-  // Nodes 1..64: GNM skeleton joints
   for (let j = 0; j < J; j++) {
     jointNodeIndices.push(j + 1);
     const p = solver.jointParents[j];
@@ -281,7 +375,6 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     nodes.push(node);
   }
 
-  // Node 65: Skinned Mesh
   const meshNodeIdx = J + 1;
   nodes.push({
     name: 'diva_gnm_mesh',
@@ -311,7 +404,7 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
   samplers.push({ input: accTimes, interpolation: 'LINEAR', output: accRootT });
   channels.push({ sampler: samplers.length - 1, target: { node: 1, path: 'translation' } });
 
-  // Per-joint quaternion rotation tracks (include every animated joint)
+  // Per-joint quaternion rotation tracks
   const J3 = J * 3;
   for (let j = 0; j < J; j++) {
     let maxMag = 0;
@@ -334,7 +427,6 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
         take.rotations[o + 2]
       );
       let q = axisAngleToQuat(wx, wy, wz);
-      // Keep quaternion hemisphere continuous for smooth SLERP in Blender/Unreal/Unity
       if (q[0] * prevQ[0] + q[1] * prevQ[1] + q[2] * prevQ[2] + q[3] * prevQ[3] < 0) {
         q = [-q[0], -q[1], -q[2], -q[3]];
       }
@@ -351,8 +443,8 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
   }
 
   // Morph target weights track
-  if (activeExprIndices.length > 0) {
-    const M = activeExprIndices.length;
+  if (targets.length > 0) {
+    const M = targets.length;
     const E = exprPack.numExpressions;
     const wTrack = new Float32Array(N * M);
     for (let f = 0; f < N; f++) {
@@ -366,7 +458,6 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     channels.push({ sampler: samplers.length - 1, target: { node: meshNodeIdx, path: 'weights' } });
   }
 
-  // Pad binary buffer to 4-byte boundary
   const binPad = (4 - (binLen % 4)) % 4;
   if (binPad) {
     binChunks.push(new Uint8Array(binPad));
@@ -380,6 +471,7 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
         attributes: {
           POSITION: accPos,
           NORMAL: accNorm,
+          TEXCOORD_0: accUv,
           JOINTS_0: accJ0,
           WEIGHTS_0: accW0,
         },
@@ -728,7 +820,8 @@ if os.path.exists(glb_path):
 if ${hasAudio ? 'True' : 'False'} and os.path.exists(wav_path):
     if not scene.sequence_editor:
         scene.sequence_editor_create()
-    scene.sequence_editor.sequences.new_sound(
+    strips = getattr(scene.sequence_editor, "strips", None) or scene.sequence_editor.sequences
+    strips.new_sound(
         name="${slug}_voice",
         filepath=wav_path,
         channel=1,

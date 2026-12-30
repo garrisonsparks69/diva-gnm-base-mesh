@@ -226,6 +226,39 @@ export class GNMMocapRetargeter {
     this.rawTrans.fill(0);
     this.rawExpr.fill(0);
     this.baseHipCenter = null;
+    this._lastPoseSec = -10;
+    this._lastFaceSec = -10;
+    this._lastHandSec = -10;
+    this._lastMode = null;
+  }
+
+  _orthonormalizeMat3(R) {
+    // Gram-Schmidt orthonormalization of columns ensuring proper SO(3) det = +1
+    const c0 = norm3(R[0], R[3], R[6]);
+    const c1Raw = [R[1], R[4], R[7]];
+    const d01 = dot3(c0, c1Raw);
+    const c1 = norm3(
+      c1Raw[0] - d01 * c0[0],
+      c1Raw[1] - d01 * c0[1],
+      c1Raw[2] - d01 * c0[2]
+    );
+    const c2 = norm3(...cross3(c0, c1));
+    return [
+      c0[0], c1[0], c2[0],
+      c0[1], c1[1], c2[1],
+      c0[2], c1[2], c2[2],
+    ];
+  }
+
+  _decayJoints(names, factor) {
+    for (let i = 0; i < names.length; i++) {
+      const idx = this.jm[names[i]];
+      if (idx === undefined) continue;
+      const o = idx * 3;
+      this.rawRot[o] *= factor;
+      this.rawRot[o + 1] *= factor;
+      this.rawRot[o + 2] *= factor;
+    }
   }
 
   setSmoothing(level) {
@@ -252,12 +285,6 @@ export class GNMMocapRetargeter {
     this.rawRot[r3 + 2] = bz;
   }
 
-  /**
-   * Convert a MediaPipe world landmark into GNM Y-up, +Z forward, +X anatomical left.
-   * MediaPipe poseWorldLandmarks has +Y down, -Z toward camera, +X image-right.
-   * When mirrorCamera=true (selfie front camera), anatomical left is mirrored so
-   * lifting your real right arm lifts the character's screen-left (mirror) arm.
-   */
   _mpToGnm(lm, mirrorCamera) {
     return mirrorCamera
       ? [lm.x, -lm.y, -lm.z]
@@ -266,7 +293,8 @@ export class GNMMocapRetargeter {
 
   /**
    * Retarget one camera frame into filtered GNM rotations, root translation,
-   * and OpenXR 68 facial expression weights.
+   * and OpenXR 68 facial expression weights. Holds last valid values across
+   * brief occlusions (decays gently after prolonged loss) to prevent zero-snaps.
    */
   processFrame({
     timeSec,
@@ -280,18 +308,29 @@ export class GNMMocapRetargeter {
     voiceLevel = 0,
     voiceLipSyncBoost = false,
   }) {
-    this.rawRot.fill(0);
-    this.rawTrans.fill(0);
-    this.rawExpr.fill(0);
+    if (this._lastMode !== mode) {
+      // Zero inactive regions when switching capture modes cleanly
+      if (mode === 'face') {
+        this._decayJoints(
+          ['hips', 'spine_1', 'spine_2', 'spine_3', 'left_arm', 'left_elbow', 'right_arm', 'right_elbow', 'left_leg', 'left_knee', 'right_leg', 'right_knee'],
+          0
+        );
+        this.rawTrans.fill(0);
+      } else if (mode === 'upper') {
+        this._decayJoints(['hips', 'left_leg', 'left_knee', 'right_leg', 'right_knee'], 0);
+        this.rawTrans.fill(0);
+      }
+      this._lastMode = mode;
+    }
 
     let Rspine3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 
     // 1. Body / Upper-body Pose retargeting
     if ((mode === 'full' || mode === 'upper') && poseWorldLandmarks && poseWorldLandmarks.length >= 29) {
+      this._lastPoseSec = timeSec;
       const lm = (i) => this._mpToGnm(poseWorldLandmarks[i], mirrorCamera);
       const vis = (i) => (poseWorldLandmarks[i].visibility ?? 1.0);
 
-      // Swap anatomical L/R indices when selfie-mirroring so avatar mirrors user naturally
       const iLSh = mirrorCamera ? 12 : 11;
       const iRSh = mirrorCamera ? 11 : 12;
       const iLEl = mirrorCamera ? 14 : 13;
@@ -311,7 +350,6 @@ export class GNMMocapRetargeter {
       const midHip = [(lHp[0] + rHp[0]) * 0.5, (lHp[1] + rHp[1]) * 0.5, (lHp[2] + rHp[2]) * 0.5];
       const midSh = [(lSh[0] + rSh[0]) * 0.5, (lSh[1] + rSh[1]) * 0.5, (lSh[2] + rSh[2]) * 0.5];
 
-      // Build torso/pelvis orthonormal frame: +X = left, +Y = up, +Z = forward
       const hipX = norm3(lHp[0] - rHp[0], lHp[1] - rHp[1], lHp[2] - rHp[2]);
       const upDir = norm3(midSh[0] - midHip[0], midSh[1] - midHip[1], midSh[2] - midHip[2]);
       const shX = norm3(lSh[0] - rSh[0], lSh[1] - rSh[1], lSh[2] - rSh[2]);
@@ -336,21 +374,17 @@ export class GNMMocapRetargeter {
       if (mode === 'full') {
         Rroot = Rhips;
         this._writeBoneLocalFromWorld('hips', Rroot, 1.5);
-        // Split spine twist/bend between hips and shoulders across spine_1..3
         const RspineDelta = mat3Mul(mat3T(Rroot), Rtorso);
         const aaSpine = clampAxisAngle(mat3ToAxisAngle(RspineDelta), 1.0);
-        const RspStep = axisAngleToMat3(
-          aaSpine[0] / (Math.hypot(...aaSpine) || 1),
-          aaSpine[1] / (Math.hypot(...aaSpine) || 1),
-          aaSpine[2] / (Math.hypot(...aaSpine) || 1),
-          Math.hypot(...aaSpine) / 3
-        );
+        const spMag = Math.hypot(...aaSpine);
+        const RspStep = spMag > 1e-6
+          ? axisAngleToMat3(aaSpine[0] / spMag, aaSpine[1] / spMag, aaSpine[2] / spMag, spMag / 3)
+          : [1, 0, 0, 0, 1, 0, 0, 0, 1];
         this._writeBoneLocalFromWorld('spine_1', RspStep, 0.45);
         this._writeBoneLocalFromWorld('spine_2', RspStep, 0.45);
         this._writeBoneLocalFromWorld('spine_3', RspStep, 0.45);
         Rspine3 = Rtorso;
 
-        // Subtle screen-space lateral & vertical root shift in full-body mode
         if (poseImageLandmarks && poseImageLandmarks.length >= 25) {
           const imMidX = (poseImageLandmarks[23].x + poseImageLandmarks[24].x) * 0.5;
           const imMidY = (poseImageLandmarks[23].y + poseImageLandmarks[24].y) * 0.5;
@@ -360,7 +394,6 @@ export class GNMMocapRetargeter {
           this.rawTrans[1] = Math.max(-0.35, Math.min(0.45, (this.baseHipCenter[1] - imMidY) * 1.1));
         }
       } else {
-        // Upper-body mode: keep hips planted, drive spine smoothly from torso orientation
         const aaTorso = clampAxisAngle(mat3ToAxisAngle(Rtorso), 0.9);
         const mag = Math.hypot(...aaTorso);
         const RspStep = mag > 1e-6
@@ -372,9 +405,8 @@ export class GNMMocapRetargeter {
         Rspine3 = Rtorso;
       }
 
-      // Helper to solve a 2-segment limb chain (upper -> lower) cleanly
       const solveChain = (jUpper, jLower, Rparent, p0, p1, p2, v1, v2) => {
-        if (v1 < 0.35) return;
+        if (v1 < 0.35) return; // Hold previous limb rotation across brief occlusion
         const dUpperTarget = norm3(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
         const dUpperRestWorld = mat3Vec(Rparent, this.restDirs[jUpper]);
         const RswingUpper = rotBetween(dUpperRestWorld, dUpperTarget);
@@ -391,29 +423,35 @@ export class GNMMocapRetargeter {
         this._writeBoneLocalFromWorld(jLower, RlowerLocal, 2.5);
       };
 
-      // Arms
       solveChain('left_arm', 'left_elbow', Rspine3, lSh, lm(iLEl), lm(iLWr), vis(iLEl), vis(iLWr));
       solveChain('right_arm', 'right_elbow', Rspine3, rSh, lm(iREl), lm(iRWr), vis(iREl), vis(iRWr));
 
-      // Legs (only in Full Body mode)
       if (mode === 'full') {
         solveChain('left_leg', 'left_knee', Rroot, lHp, lm(iLKn), lm(iLAn), vis(iLKn), vis(iLAn));
         solveChain('right_leg', 'right_knee', Rroot, rHp, lm(iRKn), lm(iRAn), vis(iRKn), vis(iRAn));
       }
+    } else if ((mode === 'full' || mode === 'upper') && timeSec - this._lastPoseSec > 0.6) {
+      // Gentle decay toward neutral only after prolonged body tracking loss
+      this._decayJoints(
+        ['hips', 'spine_1', 'spine_2', 'spine_3', 'left_arm', 'left_elbow', 'right_arm', 'right_elbow', 'left_leg', 'left_knee', 'right_leg', 'right_knee'],
+        0.92
+      );
+      this.rawTrans[0] *= 0.92;
+      this.rawTrans[1] *= 0.92;
+      this.rawTrans[2] *= 0.92;
     }
 
     // 2. Head Rotation & Facial Expressions from MediaPipe FaceLandmarker
     if (faceMatrix4 && faceMatrix4.length === 16) {
-      // MediaPipe column-major 4x4 facialTransformationMatrix -> upper-left 3x3
-      // Flip X for mirror mode so turning left turns avatar naturally like a mirror
+      this._lastFaceSec = timeSec;
       const m = faceMatrix4;
       const sx = mirrorCamera ? -1 : 1;
-      // Convert MP camera-space matrix to GNM Y-up head rotation
-      const RheadWorld = [
-        m[0],       m[4] * sx,  m[8] * sx,
-        m[1] * sx,  m[5],       m[9],
-        m[2] * sx,  m[6],       m[10],
-      ];
+      // Extract column-major upper 3x3 conjugated by diag(sx, 1, 1) and orthonormalize to SO(3)
+      const RheadWorld = this._orthonormalizeMat3([
+        m[0],      m[4] * sx, m[8] * sx,
+        m[1] * sx, m[5],      m[9],
+        m[2] * sx, m[6],      m[10],
+      ]);
       const RheadRel = mat3Mul(mat3T(Rspine3), RheadWorld);
       const aaHead = clampAxisAngle(mat3ToAxisAngle(RheadRel), 1.25);
       const hMag = Math.hypot(...aaHead);
@@ -421,25 +459,38 @@ export class GNMMocapRetargeter {
         const ax = aaHead[0] / hMag, ay = aaHead[1] / hMag, az = aaHead[2] / hMag;
         this._writeBoneLocalFromWorld('neck', axisAngleToMat3(ax, ay, az, hMag * 0.35), 0.55);
         this._writeBoneLocalFromWorld('head', axisAngleToMat3(ax, ay, az, hMag * 0.65), 0.95);
+      } else {
+        this._decayJoints(['neck', 'head'], 0.85);
       }
+    } else if (timeSec - this._lastFaceSec > 0.5) {
+      this._decayJoints(['neck', 'head', 'left_eye', 'right_eye'], 0.9);
     }
 
     if (arkitScores && this.solver.expressionPack) {
-      this.solver.expressionPack.mapArkitToOpenXR(arkitScores, this.rawExpr);
+      this._lastFaceSec = timeSec;
+      this.solver.expressionPack.mapArkitToOpenXR(arkitScores, this.rawExpr, mirrorCamera);
 
-      // Drive GNM left_eye / right_eye joints cleanly from eye look scores
-      const yawL = ((arkitScores.eyeLookOutLeft || 0) - (arkitScores.eyeLookInLeft || 0)) * 0.38;
-      const pitchL = ((arkitScores.eyeLookDownLeft || 0) - (arkitScores.eyeLookUpLeft || 0)) * 0.30;
-      const yawR = ((arkitScores.eyeLookInRight || 0) - (arkitScores.eyeLookOutRight || 0)) * 0.38;
-      const pitchR = ((arkitScores.eyeLookDownRight || 0) - (arkitScores.eyeLookUpRight || 0)) * 0.30;
+      // Drive GNM left_eye / right_eye joints cleanly (respecting mirrorCamera!)
+      const g = (name) => {
+        if (!mirrorCamera) return arkitScores[name] || 0;
+        if (name.endsWith('Left')) return arkitScores[name.slice(0, -4) + 'Right'] || 0;
+        if (name.endsWith('Right')) return arkitScores[name.slice(0, -5) + 'Left'] || 0;
+        return arkitScores[name] || 0;
+      };
+      const yawL = (g('eyeLookOutLeft') - g('eyeLookInLeft')) * 0.38;
+      const pitchL = (g('eyeLookDownLeft') - g('eyeLookUpLeft')) * 0.30;
+      const yawR = (g('eyeLookInRight') - g('eyeLookOutRight')) * 0.38;
+      const pitchR = (g('eyeLookDownRight') - g('eyeLookUpRight')) * 0.30;
 
       const leIdx = this.jm['left_eye'] * 3;
       const reIdx = this.jm['right_eye'] * 3;
       if (leIdx >= 0) { this.rawRot[leIdx + 1] = pitchL; this.rawRot[leIdx + 2] = yawL; }
       if (reIdx >= 0) { this.rawRot[reIdx + 1] = pitchR; this.rawRot[reIdx + 2] = yawR; }
+    } else if (timeSec - this._lastFaceSec > 0.5) {
+      for (let i = 0; i < this.rawExpr.length; i++) this.rawExpr[i] *= 0.88;
     }
 
-    // Optional voice-driven jaw boost (helpful in Full Body distance shots when face is tiny)
+    // Optional voice-driven jaw boost
     if (voiceLipSyncBoost && voiceLevel > 0.04 && this.solver.expressionPack) {
       const jawIdx = this.solver.expressionPack.nameToIndex['jaw_drop'];
       if (jawIdx !== undefined) {
@@ -448,9 +499,17 @@ export class GNMMocapRetargeter {
       }
     }
 
-    // 3. Hand finger curl approximation from HandLandmarker (if provided)
+    // 3. Hand finger curls (with gentle decay on occlusion)
     if (handLandmarks && handLandmarks.length > 0) {
+      this._lastHandSec = timeSec;
       this._applyHandCurls(handLandmarks, mirrorCamera);
+    } else if (timeSec - this._lastHandSec > 0.4) {
+      const fingers = ['index', 'middle', 'ring', 'pinky'];
+      for (const side of ['left', 'right']) {
+        for (const f of fingers) {
+          this._decayJoints([`${side}_hand_${f}_1`, `${side}_hand_${f}_2`, `${side}_hand_${f}_3`], 0.88);
+        }
+      }
     }
 
     // 4. Adaptive 1-Euro smoothing

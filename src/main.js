@@ -126,16 +126,29 @@ function showToast(msg) {
   }, 2400);
 }
 
-function captureSnapshot() {
+let _lastSavedSculptRef = null;
+let _sculptDirty = false;
+
+function captureSnapshot(includeSculptClone = false) {
+  let sculptSnap = null;
+  if (solver && solver.hasSculptDeltas()) {
+    if (includeSculptClone || _sculptDirty || !_lastSavedSculptRef) {
+      _lastSavedSculptRef = solver.cloneSculptDeltas();
+      _sculptDirty = false;
+    }
+    sculptSnap = _lastSavedSculptRef;
+  }
   return {
     state: cloneState(state),
-    sculptDeltas: solver ? solver.cloneSculptDeltas() : null,
+    sculptDeltas: sculptSnap,
   };
 }
 
 function restoreSnapshot(snap) {
   state = cloneState(snap.state);
   if (solver) solver.restoreSculptDeltas(snap.sculptDeltas);
+  _lastSavedSculptRef = snap.sculptDeltas;
+  _sculptDirty = false;
 }
 
 function pushUndo(snapshot) {
@@ -787,8 +800,9 @@ function renderSculptTab() {
     b.textContent = lbl;
     b.addEventListener('click', () => {
       if (!solver) return;
-      pushUndo(captureSnapshot());
+      pushUndo(captureSnapshot(true));
       solver.symmetrizeSculptDeltas(mode);
+      _sculptDirty = true;
       state.symmetry = true;
       evaluateAndRender();
       showToast(`Applied ${lbl}`);
@@ -828,8 +842,9 @@ function renderSculptTab() {
       showToast('No sculpt strokes to clear');
       return;
     }
-    pushUndo(captureSnapshot());
+    pushUndo(captureSnapshot(true));
     solver.clearSculptDeltas();
+    _sculptDirty = true;
     evaluateAndRender();
     showToast('Cleared sculpt strokes');
   });
@@ -978,12 +993,16 @@ function updateExportSummary() {
 }
 
 function openExportModal() {
-  // Pause live mocap playback to clean A-Pose when opening export
+  // Pause live mocap camera, take playback, or Rig preview so OBJ exports clean A/T bind pose
+  if (mocapStudio && mocapStudio.isControllingPose()) {
+    mocapStudio.stopCamera();
+    mocapStudio.stopPlayback();
+  }
   if (state.pose === 'mocap') {
     state.pose = 'apose';
-    updateMocapLoop();
-    evaluateAndRender(false);
   }
+  updateMocapLoop();
+  evaluateAndRender(false);
   elOptExportSym.checked = state.symmetry;
   elBtnShareObj.hidden = !canNativeShareFiles();
   updateExportSummary();
@@ -1065,10 +1084,13 @@ function renderSavedSlots() {
     const info = document.createElement('div');
     info.className = 'save-item-info';
     const tag = slot.hasSculpt ? ' · Sculpted' : '';
-    info.innerHTML = `
-      <div class="save-item-name">${slot.name}</div>
-      <div class="save-item-meta">${slot.heightCm} cm · ${(slot.pose || 'apose').toUpperCase()}${tag} · ${slot.date}</div>
-    `;
+    const nameEl = document.createElement('div');
+    nameEl.className = 'save-item-name';
+    nameEl.textContent = slot.name;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'save-item-meta';
+    metaEl.textContent = `${slot.heightCm} cm · ${(slot.pose || 'apose').toUpperCase()}${tag} · ${slot.date}`;
+    info.append(nameEl, metaEl);
     const loadSlot = () => {
       pushUndo(captureSnapshot());
       state = cloneState(slot.state);
@@ -1376,13 +1398,15 @@ async function init() {
 
     viewport = new SculptViewport(elCanvas, solver);
     viewport.onStrokeStart = () => {
-      strokeStartSnapshot = captureSnapshot();
+      strokeStartSnapshot = captureSnapshot(true);
     };
     viewport.onMeshSculpted = () => {
+      _sculptDirty = true;
       evaluateAndRender(false);
     };
     viewport.onStrokeEnd = (modified) => {
       if (modified && strokeStartSnapshot) {
+        _sculptDirty = true;
         pushUndo(strokeStartSnapshot);
         saveAutosave();
       }

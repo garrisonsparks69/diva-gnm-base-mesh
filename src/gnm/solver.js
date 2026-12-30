@@ -245,6 +245,16 @@ export class GNMBodySolver {
     // Precompute smooth anatomical region weights from GNM's 88-joint rig
     this.regionWeights = this._buildAnatomicalRegionWeights();
 
+    // Precompute paired L/R joint mirror map so X-Symmetry aligns skeleton joints to 0.000mm too
+    this.jointMirrorIndices = new Int32Array(this.numControlJoints);
+    for (let j = 0; j < this.numControlJoints; j++) {
+      const name = this.jointNames[j];
+      let mirrorName = name;
+      if (name.startsWith('left_')) mirrorName = 'right_' + name.slice(5);
+      else if (name.startsWith('right_')) mirrorName = 'left_' + name.slice(6);
+      this.jointMirrorIndices[j] = this.jointMap[mirrorName] ?? j;
+    }
+
     // Persistent bind-space sculpt displacement layer (survives pose & slider edits)
     this.sculptDeltas = new Float32Array(this.numVertices * 3);
     this.hasPoseActive = false;
@@ -733,6 +743,7 @@ export class GNMBodySolver {
 
     if (enforceSymmetry) {
       this._symmetrizeInPlace(this.vBind, 'avg');
+      this._symmetrizeJointsInPlace(this.jBind);
     }
 
     let hasPose = false;
@@ -1062,18 +1073,57 @@ export class GNMBodySolver {
     );
     let b = false;
     if (mirrorX) {
-      // Avoid double-stamping if cursor is almost on X=0 plane; blend smoothly
       if (Math.abs(hitPoint[0]) > 0.004) {
         b = applyOneSide(
           -hitPoint[0], hitPoint[1], hitPoint[2],
           -hitNormal[0], hitNormal[1], hitNormal[2]
         );
       } else {
-        // Snap centerline sculpt deltas cleanly symmetric
-        this.symmetrizeSculptDeltas('avg');
+        // Only average vertices within the brush sphere so unrelated asymmetric strokes survive
+        const r2 = radius * radius;
+        const v = this.vOut;
+        const sd = this.sculptDeltas;
+        const mir = this.mirrorIndices;
+        for (let i = 0; i < this.numVertices; i++) {
+          const i3 = i * 3;
+          const dx = v[i3] - hitPoint[0];
+          const dy = v[i3 + 1] - hitPoint[1];
+          const dz = v[i3 + 2] - hitPoint[2];
+          if (dx * dx + dy * dy + dz * dz >= r2) continue;
+          const m = mir[i];
+          if (m === i) {
+            sd[i3] = 0;
+          } else if (m > i) {
+            const m3 = m * 3;
+            const ax = 0.5 * (sd[i3] - sd[m3]);
+            const ay = 0.5 * (sd[i3 + 1] + sd[m3 + 1]);
+            const az = 0.5 * (sd[i3 + 2] + sd[m3 + 2]);
+            sd[i3] = ax; sd[i3 + 1] = ay; sd[i3 + 2] = az;
+            sd[m3] = -ax; sd[m3 + 1] = ay; sd[m3 + 2] = az;
+          }
+        }
       }
     }
     return a || b;
+  }
+
+  _symmetrizeJointsInPlace(joints) {
+    const jm = this.jointMirrorIndices;
+    const J = this.numControlJoints;
+    for (let j = 0; j < J; j++) {
+      const m = jm[j];
+      const j3 = j * 3;
+      if (m === j) {
+        joints[j3] = 0;
+      } else if (m > j) {
+        const m3 = m * 3;
+        const ax = 0.5 * (joints[j3] - joints[m3]);
+        const ay = 0.5 * (joints[j3 + 1] + joints[m3 + 1]);
+        const az = 0.5 * (joints[j3 + 2] + joints[m3 + 2]);
+        joints[j3] = ax; joints[j3 + 1] = ay; joints[j3 + 2] = az;
+        joints[m3] = -ax; joints[m3 + 1] = ay; joints[m3 + 2] = az;
+      }
+    }
   }
 
   /**

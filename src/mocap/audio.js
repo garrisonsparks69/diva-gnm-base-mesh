@@ -75,21 +75,45 @@ export class VoiceRecorder {
     this.processor = null;
     this.muteGain = null;
     this.recording = false;
+    this.hasMic = false;
     this.chunks = [];
     this.totalSamples = 0;
     this.sampleRate = 48000;
     this.level = 0; // live smoothed RMS 0..1
   }
 
+  /**
+   * Call synchronously inside a user tap handler before any async awaits
+   * so iOS Safari unlocks WebAudio within the user-gesture window.
+   */
+  unlock() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!this.ctx || this.ctx.state === 'closed') {
+        this.ctx = new AudioCtx();
+      }
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    } catch {
+      // Ignore if AudioContext unavailable
+    }
+  }
+
   async attachStream(mediaStream) {
-    this.detach();
+    // Disconnect old graph while preserving unlocked AudioContext if still open
+    this._disconnectNodes();
+    this.hasMic = false;
     const audioTracks = mediaStream.getAudioTracks();
     if (!audioTracks || audioTracks.length === 0) return false;
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    this.ctx = new AudioCtx();
+    if (!this.ctx || this.ctx.state === 'closed') {
+      this.ctx = new AudioCtx();
+    }
     if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
+      await this.ctx.resume().catch(() => {});
     }
     this.sampleRate = this.ctx.sampleRate || 48000;
     this.stream = mediaStream;
@@ -102,7 +126,6 @@ export class VoiceRecorder {
 
     this.processor.onaudioprocess = (ev) => {
       const input = ev.inputBuffer.getChannelData(0);
-      // Compute live VU RMS level
       let sum = 0;
       for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
       const rms = Math.sqrt(sum / input.length);
@@ -119,6 +142,7 @@ export class VoiceRecorder {
     this.source.connect(this.processor);
     this.processor.connect(this.muteGain);
     this.muteGain.connect(this.ctx.destination);
+    this.hasMic = true;
     return true;
   }
 
@@ -149,20 +173,29 @@ export class VoiceRecorder {
     };
   }
 
-  detach() {
-    this.recording = false;
-    this.level = 0;
+  _disconnectNodes() {
     try {
       if (this.processor) this.processor.disconnect();
       if (this.source) this.source.disconnect();
       if (this.muteGain) this.muteGain.disconnect();
-      if (this.ctx) this.ctx.close();
     } catch {
       // Ignore cleanup errors
     }
     this.processor = null;
     this.source = null;
     this.muteGain = null;
+  }
+
+  detach() {
+    this.recording = false;
+    this.hasMic = false;
+    this.level = 0;
+    this._disconnectNodes();
+    try {
+      if (this.ctx && this.ctx.state !== 'closed') this.ctx.close();
+    } catch {
+      // Ignore cleanup errors
+    }
     this.ctx = null;
     this.stream = null;
   }
@@ -181,13 +214,23 @@ export class TakeAudioPlayer {
     this.startOffsetSec = 0;
   }
 
+  unlock() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!this.ctx || this.ctx.state === 'closed') this.ctx = new AudioCtx();
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    } catch {
+      // Ignore
+    }
+  }
+
   async loadWavBuffer(wavBuffer) {
     this.stop();
     this.buffer = null;
     if (!wavBuffer || wavBuffer.byteLength <= 44) return false;
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!this.ctx) this.ctx = new AudioCtx();
-    // decodeAudioData detaches the passed buffer in some browsers, so slice a copy
+    if (!this.ctx || this.ctx.state === 'closed') this.ctx = new AudioCtx();
     const copy = wavBuffer.slice(0);
     this.buffer = await this.ctx.decodeAudioData(copy);
     return true;
@@ -196,13 +239,13 @@ export class TakeAudioPlayer {
   async play(offsetSec = 0, durationSec = undefined) {
     if (!this.buffer || !this.ctx) return false;
     this.stop();
-    if (this.ctx.state === 'suspended') await this.ctx.resume();
     const safeOff = Math.max(0, Math.min(this.buffer.duration - 0.01, offsetSec));
+    this.startOffsetSec = safeOff;
+    if (this.ctx.state === 'suspended') await this.ctx.resume();
     const src = this.ctx.createBufferSource();
     src.buffer = this.buffer;
     src.connect(this.ctx.destination);
     this.source = src;
-    this.startOffsetSec = safeOff;
     this.startCtxTime = this.ctx.currentTime;
     this.playing = true;
     src.onended = () => {

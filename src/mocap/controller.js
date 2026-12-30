@@ -274,6 +274,8 @@ export class MocapStudioController {
 
   async startCamera() {
     if (this.cameraStarting) return;
+    // Unlock WebAudio synchronously within the user tap gesture (iOS Safari requirement)
+    if (this.recordAudio) this.voice.unlock();
     this.stopPlayback();
     this.cameraStarting = true;
     this.cameraStatus = 'Loading facial expressions & camera...';
@@ -290,7 +292,10 @@ export class MocapStudioController {
       });
 
       if (this.recordAudio) {
-        await this.voice.attachStream(stream);
+        const micOk = await this.voice.attachStream(stream);
+        if (!micOk) {
+          this.showToast('Camera started (microphone unavailable — video-only)');
+        }
       } else {
         this.voice.detach();
       }
@@ -309,11 +314,11 @@ export class MocapStudioController {
         this.elPipVideo.classList.toggle('mirrored', this.facingMode === 'user');
       }
       if (this.onPoseOverrideChange) this.onPoseOverrideChange(true);
-      this.showToast('Live mocap active');
+      this.showToast(this.voice.hasMic ? 'Live mocap + voice active' : 'Live mocap active');
     } catch (err) {
       console.error(err);
       this.cameraStatus = '';
-      this.stopCamera();
+      this._teardownCameraHardware();
       this.showToast(`Camera error: ${err.message || 'Permission denied'}`);
     } finally {
       this.cameraStarting = false;
@@ -321,10 +326,7 @@ export class MocapStudioController {
     }
   }
 
-  stopCamera() {
-    if (this.isRecording) {
-      this.stopRecording();
-    }
+  _teardownCameraHardware() {
     this._cancelCountdown();
     this.cameraActive = false;
     this.tracker.stopCamera();
@@ -332,6 +334,14 @@ export class MocapStudioController {
     if (this.elPipWrap) this.elPipWrap.hidden = true;
     if (this.elPipRecBadge) this.elPipRecBadge.hidden = true;
     if (this.onPoseOverrideChange) this.onPoseOverrideChange(false);
+  }
+
+  async stopCamera() {
+    if (this.isRecording) {
+      await this.stopRecording({ teardownCamera: true });
+      return;
+    }
+    this._teardownCameraHardware();
     this.render();
   }
 
@@ -346,7 +356,7 @@ export class MocapStudioController {
 
   async toggleRecord() {
     if (this.isRecording) {
-      await this.stopRecording();
+      await this.stopRecording({ teardownCamera: true });
       return;
     }
     if (this.isCountdown) {
@@ -354,6 +364,7 @@ export class MocapStudioController {
       this.render();
       return;
     }
+    if (this.recordAudio) this.voice.unlock();
     if (!this.cameraActive) {
       await this.startCamera();
       if (!this.cameraActive) return;
@@ -385,17 +396,18 @@ export class MocapStudioController {
   _beginRecordingNow() {
     this.isRecording = true;
     this.recorder.start();
-    if (this.recordAudio) this.voice.startRecording();
+    if (this.recordAudio && this.voice.hasMic) this.voice.startRecording();
     if (this.elPipRecBadge) this.elPipRecBadge.hidden = false;
     this.render();
   }
 
-  async stopRecording() {
+  async stopRecording({ teardownCamera = true } = {}) {
     if (!this.isRecording) return;
     this.isRecording = false;
     if (this.elPipRecBadge) this.elPipRecBadge.hidden = true;
 
-    const audioResult = this.recordAudio ? this.voice.stopRecording() : null;
+    // Harvest voice & motion frames synchronously BEFORE detaching hardware
+    const audioResult = this.recordAudio && this.voice.hasMic ? this.voice.stopRecording() : null;
     const take = this.recorder.stop(
       {
         slate: this.slateName,
@@ -405,25 +417,39 @@ export class MocapStudioController {
       audioResult
     );
 
-    await this.store.save(take);
-    this.selectedTakeId = take.id;
-    this.playheadSec = 0;
-    await this.refreshTakes();
-    this.subView = 'takes';
-    this.stopCamera();
-    await this.selectTake(take.id);
-    this.showToast(`Saved ${take.name} (${take.durationSec.toFixed(1)}s)`);
+    if (teardownCamera) {
+      this._teardownCameraHardware();
+    }
+
+    try {
+      await this.store.save(take);
+      this.selectedTakeId = take.id;
+      this.playheadSec = 0;
+      await this.refreshTakes();
+      this.subView = 'takes';
+      await this.selectTake(take.id);
+      this.showToast(`Saved ${take.name} (${take.durationSec.toFixed(1)}s)`);
+    } catch (err) {
+      console.error(err);
+      this.showToast(`Could not save take: ${err.message || 'Storage error'}`);
+    }
   }
 
   async createDemoTake() {
-    await this.ensureExpressionsLoaded();
-    const take = createDemoPerformanceTake(this.solver, this.exprPack, this.nextTakeNum);
-    await this.store.save(take);
-    await this.refreshTakes();
-    this.subView = 'takes';
-    await this.selectTake(take.id);
-    this.startPlayback();
-    this.showToast(`Created ${take.name} — playing with synced audio`);
+    this.audioPlayer.unlock();
+    try {
+      await this.ensureExpressionsLoaded();
+      const take = createDemoPerformanceTake(this.solver, this.exprPack, this.nextTakeNum);
+      await this.store.save(take);
+      await this.refreshTakes();
+      this.subView = 'takes';
+      await this.selectTake(take.id);
+      await this.startPlayback();
+      this.showToast(`Created ${take.name} — playing with synced audio`);
+    } catch (err) {
+      console.error(err);
+      this.showToast(`Failed to create test take: ${err.message || 'Network error'}`);
+    }
   }
 
   async selectTake(id) {
@@ -431,16 +457,17 @@ export class MocapStudioController {
     this.selectedTakeId = id;
     const take = this.getSelectedTake();
     if (take) {
-      await this.ensureExpressionsLoaded();
-      this.playheadSec = take.trimInSec || 0;
-      if (take.hasAudio && take.audioWav) {
-        try {
-          await this.audioPlayer.loadWavBuffer(take.audioWav);
-        } catch {
-          // Audio decode failed in restricted browser
+      try {
+        await this.ensureExpressionsLoaded();
+        this.playheadSec = take.trimInSec || 0;
+        if (take.hasAudio && take.audioWav) {
+          await this.audioPlayer.loadWavBuffer(take.audioWav).catch(() => {});
         }
+        this._renderTakeFrame(take, this.playheadSec);
+      } catch (err) {
+        console.error(err);
+        this.showToast('Could not load facial expression data');
       }
-      this._renderTakeFrame(take, this.playheadSec);
     }
     this.render();
   }
@@ -448,8 +475,16 @@ export class MocapStudioController {
   async startPlayback() {
     const take = this.getSelectedTake();
     if (!take) return;
-    if (this.cameraActive) this.stopCamera();
-    await this.ensureExpressionsLoaded();
+    this.audioPlayer.unlock();
+    if (this.cameraActive) await this.stopCamera();
+
+    try {
+      await this.ensureExpressionsLoaded();
+    } catch (err) {
+      console.error(err);
+      this.showToast('Could not load expression pack for playback');
+      return;
+    }
 
     const inSec = take.trimInSec || 0;
     const outSec = take.trimOutSec ?? take.durationSec;
@@ -542,52 +577,57 @@ export class MocapStudioController {
   async _runTakeExport(kind, preferShare) {
     const take = this.getSelectedTake();
     if (!take) return;
-    await this.ensureExpressionsLoaded();
-    const state = this.getState();
-    const slug = safeSlug(take.name);
+    try {
+      await this.ensureExpressionsLoaded();
+      const state = this.getState();
+      const slug = safeSlug(take.name);
 
-    this.showToast(`Building ${kind.toUpperCase()} export...`);
-    await new Promise((r) => setTimeout(r, 20));
+      this.showToast(`Building ${kind.toUpperCase()} export...`);
+      await new Promise((r) => setTimeout(r, 20));
 
-    let blob = null;
-    let filename = '';
+      let blob = null;
+      let filename = '';
 
-    if (kind === 'zip') {
-      const res = buildTakeZipBundle(this.solver, this.exprPack, state, take);
-      blob = res.blob;
-      filename = res.filename;
-    } else if (kind === 'glb') {
-      const res = buildAnimatedTakeGLB(this.solver, this.exprPack, state, take);
-      blob = res.blob;
-      filename = `${slug}.glb`;
-    } else if (kind === 'bvh') {
-      const res = buildTakeBVH(this.solver, state, take);
-      blob = res.blob;
-      filename = `${slug}.bvh`;
-    } else if (kind === 'wav') {
-      const res = buildTakeWAV(take);
-      if (!res) {
-        this.showToast('This take has no recorded voice audio');
-        return;
+      if (kind === 'zip') {
+        const res = buildTakeZipBundle(this.solver, this.exprPack, state, take);
+        blob = res.blob;
+        filename = res.filename;
+      } else if (kind === 'glb') {
+        const res = buildAnimatedTakeGLB(this.solver, this.exprPack, state, take);
+        blob = res.blob;
+        filename = `${slug}.glb`;
+      } else if (kind === 'bvh') {
+        const res = buildTakeBVH(this.solver, state, take);
+        blob = res.blob;
+        filename = `${slug}.bvh`;
+      } else if (kind === 'wav') {
+        const res = buildTakeWAV(take);
+        if (!res) {
+          this.showToast('This take has no recorded voice audio');
+          return;
+        }
+        blob = res.blob;
+        filename = `${slug}.wav`;
+      } else if (kind === 'json') {
+        const res = buildTakeGNMJson(this.solver, this.exprPack, state, take);
+        blob = res.blob;
+        filename = `${slug}_gnm.json`;
+      } else if (kind === 'csv') {
+        const res = buildTakeFacialCSV(this.exprPack, take);
+        blob = res.blob;
+        filename = `${slug}_face.csv`;
       }
-      blob = res.blob;
-      filename = `${slug}.wav`;
-    } else if (kind === 'json') {
-      const res = buildTakeGNMJson(this.solver, this.exprPack, state, take);
-      blob = res.blob;
-      filename = `${slug}_gnm.json`;
-    } else if (kind === 'csv') {
-      const res = buildTakeFacialCSV(this.exprPack, take);
-      blob = res.blob;
-      filename = `${slug}_face.csv`;
-    }
 
-    if (!blob) return;
-    const outcome = await shareOrDownloadFile(blob, filename, { preferShare });
-    if (outcome !== 'cancelled') {
-      const mb = (blob.size / 1048576).toFixed(2);
-      this.showToast(`Exported ${filename} (${mb} MB)`);
-      if (this.elTakeExportModal) this.elTakeExportModal.hidden = true;
+      if (!blob) return;
+      const outcome = await shareOrDownloadFile(blob, filename, { preferShare });
+      if (outcome !== 'cancelled') {
+        const mb = (blob.size / 1048576).toFixed(2);
+        this.showToast(`Exported ${filename} (${mb} MB)`);
+        if (this.elTakeExportModal) this.elTakeExportModal.hidden = true;
+      }
+    } catch (err) {
+      console.error(err);
+      this.showToast(`Export failed: ${err.message || 'Unknown error'}`);
     }
   }
 
@@ -680,10 +720,15 @@ export class MocapStudioController {
     // Live Voice VU Meter
     const vuWrap = document.createElement('div');
     vuWrap.className = 'vu-row';
+    const micStatus = !this.recordAudio
+      ? 'MUTED'
+      : this.cameraActive && !this.voice.hasMic
+        ? 'NO MIC'
+        : 'WAV ON';
     vuWrap.innerHTML = `
       <span class="vu-label">Mic</span>
       <div class="vu-track"><div id="mocap-vu-fill" class="vu-fill" style="width:${Math.round(this.voice.level * 100)}%"></div></div>
-      <span class="vu-tag">${this.recordAudio ? 'WAV ON' : 'MUTED'}</span>
+      <span class="vu-tag">${micStatus}</span>
     `;
     transSec.appendChild(vuWrap);
     el.appendChild(transSec);
@@ -1103,10 +1148,13 @@ export class MocapStudioController {
           ? ' · Trimmed'
           : '';
       const tagStr = take.tags && take.tags.length ? ` · ${take.tags.map((x) => `#${x}`).join(' ')}` : '';
-      info.innerHTML = `
-        <div class="save-item-name">${take.favorite ? '★ ' : ''}${take.name}</div>
-        <div class="save-item-meta">${take.durationSec.toFixed(1)}s · ${take.fps}fps · ${take.mode}${take.hasAudio ? ' · WAV' : ''}${trimTag}${tagStr}</div>
-      `;
+      const nameEl = document.createElement('div');
+      nameEl.className = 'save-item-name';
+      nameEl.textContent = `${take.favorite ? '★ ' : ''}${take.name}`;
+      const metaEl = document.createElement('div');
+      metaEl.className = 'save-item-meta';
+      metaEl.textContent = `${take.durationSec.toFixed(1)}s · ${take.fps}fps · ${take.mode}${take.hasAudio ? ' · WAV' : ''}${trimTag}${tagStr}`;
+      info.append(nameEl, metaEl);
       info.addEventListener('click', () => this.selectTake(take.id));
 
       const actions = document.createElement('div');

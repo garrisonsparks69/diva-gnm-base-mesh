@@ -122,13 +122,19 @@ export class OpenXRExpressionPack {
   }
 
   /**
-   * Map MediaPipe FaceLandmarker 52 ARKit scores (plain map or category array)
-   * onto GNM's 68 OpenXR expression channels.
-   * Note: MediaPipe's *Left / *Right are anatomical subject left/right.
+   * Map MediaPipe FaceLandmarker 52 ARKit scores onto GNM's 68 OpenXR channels.
+   * When mirrorLR=true (front selfie camera mirror mode), Left/Right facial
+   * asymmetries swap so the avatar mirrors the performer like a real mirror.
    */
-  mapArkitToOpenXR(arkitMap, out68 = new Float32Array(this.numExpressions)) {
+  mapArkitToOpenXR(arkitMap, out68 = new Float32Array(this.numExpressions), mirrorLR = false) {
     out68.fill(0);
-    const g = (name) => arkitMap[name] || 0;
+    const swapName = (name) => {
+      if (!mirrorLR) return name;
+      if (name.endsWith('Left')) return name.slice(0, -4) + 'Right';
+      if (name.endsWith('Right')) return name.slice(0, -5) + 'Left';
+      return name;
+    };
+    const g = (name) => arkitMap[swapName(name)] || 0;
     const set = (oxrName, val) => {
       const idx = this.nameToIndex[oxrName];
       if (idx !== undefined) out68[idx] = Math.max(0, Math.min(1.25, val));
