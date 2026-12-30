@@ -15,6 +15,65 @@ const FACE_MODEL_URL =
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
+const MOUTH_ROI_W = 24;
+const MOUTH_ROI_H = 16;
+
+/**
+ * Pure pixel classifier for inner-mouth tongue detection.
+ * Inspects an elliptical interior mask inside the cropped inner-lip ROI
+ * (excluding outer lip border & white teeth) to estimate tongue extension
+ * and directional centroid { out, left, right, up, down, coverage }.
+ */
+export function analyzeMouthPixels(rgba, width, height, mirrorCamera = true) {
+  let scoreSum = 0;
+  let weightX = 0;
+  let weightY = 0;
+  let innerCount = 0;
+
+  for (let y = 0; y < height; y++) {
+    const ny = ((y + 0.5) / height) * 2 - 1;
+    for (let x = 0; x < width; x++) {
+      const nx = ((x + 0.5) / width) * 2 - 1;
+      // Elliptical interior excludes lip edges
+      if (nx * nx + ny * ny > 0.78) continue;
+      innerCount++;
+      const off = (y * width + x) * 4;
+      const r = rgba[off];
+      const g = rgba[off + 1];
+      const b = rgba[off + 2];
+      // Warm pink/red flesh over dark mouth interior, rejecting bright ivory teeth
+      const maxGB = g > b ? g : b;
+      if (r > 95 && r > g * 1.18 && r > b * 1.14 && r - maxGB > 18) {
+        const s = Math.min(1, ((r - maxGB) / 65) * (r / 150));
+        scoreSum += s;
+        weightX += nx * s;
+        weightY += ny * s;
+      }
+    }
+  }
+
+  const coverage = innerCount > 0 ? scoreSum / innerCount : 0;
+  const out = Math.max(0, Math.min(1.2, (coverage - 0.12) * 3.0));
+  if (out < 0.02 || scoreSum < 1e-4) {
+    return { out: 0, left: 0, right: 0, up: 0, down: 0, coverage };
+  }
+
+  const cx = weightX / scoreSum; // -1..+1 in camera image X
+  const cy = weightY / scoreSum; // -1..+1 in camera image Y (+down)
+  // In selfie mirror mode, image right (+cx) corresponds to avatar anatomical right (-X)
+  const dirX = mirrorCamera ? -cx : cx;
+  const dirScale = Math.min(1, out * 1.5);
+
+  return {
+    out,
+    left: Math.max(0, Math.min(1.2, dirX * 1.65)) * dirScale,
+    right: Math.max(0, Math.min(1.2, -dirX * 1.65)) * dirScale,
+    up: Math.max(0, Math.min(1.2, -cy * 1.65)) * dirScale,
+    down: Math.max(0, Math.min(1.2, cy * 1.65)) * dirScale,
+    coverage,
+  };
+}
+
 export class MediaPipeMocapTracker {
   constructor() {
     this.vision = null;
@@ -27,6 +86,8 @@ export class MediaPipeMocapTracker {
     this.facingMode = 'user'; // 'user' (selfie) | 'environment' (rear tripod)
     this.lastVideoTime = -1;
     this.lastTimestampMs = 0;
+    this._mouthCanvas = null;
+    this._mouthCtx = null;
   }
 
   async _ensureFileset(onStatus) {
@@ -151,11 +212,43 @@ export class MediaPipeMocapTracker {
     this.lastVideoTime = -1;
   }
 
+  _detectCameraTongue(video, faceLandmarks, jawOpen, mirrorCamera) {
+    if (!faceLandmarks || faceLandmarks.length < 309 || jawOpen < 0.20) return null;
+    const upLip = faceLandmarks[13];
+    const loLip = faceLandmarks[14];
+    const cL = faceLandmarks[78];
+    const cR = faceLandmarks[308];
+    if (!upLip || !loLip || !cL || !cR) return null;
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const x0 = Math.max(0, Math.floor(Math.min(cL.x, cR.x) * vw));
+    const x1 = Math.min(vw, Math.ceil(Math.max(cL.x, cR.x) * vw));
+    const y0 = Math.max(0, Math.floor(Math.min(upLip.y, loLip.y) * vh));
+    const y1 = Math.min(vh, Math.ceil(Math.max(upLip.y, loLip.y) * vh));
+    const bw = x1 - x0;
+    const bh = y1 - y0;
+    if (bw < 8 || bh < 5) return null;
+
+    if (!this._mouthCanvas) {
+      this._mouthCanvas = document.createElement('canvas');
+      this._mouthCanvas.width = MOUTH_ROI_W;
+      this._mouthCanvas.height = MOUTH_ROI_H;
+      this._mouthCtx = this._mouthCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this._mouthCtx) return null;
+
+    this._mouthCtx.drawImage(video, x0, y0, bw, bh, 0, 0, MOUTH_ROI_W, MOUTH_ROI_H);
+    const img = this._mouthCtx.getImageData(0, 0, MOUTH_ROI_W, MOUTH_ROI_H);
+    return analyzeMouthPixels(img.data, MOUTH_ROI_W, MOUTH_ROI_H, mirrorCamera);
+  }
+
   /**
    * Run active MediaPipe detectors on the latest camera video frame.
    * Returns null if video hasn't advanced a frame yet.
    */
-  detectFrame(mode = 'upper', includeHands = false) {
+  detectFrame(mode = 'upper', includeHands = false, options = {}) {
+    const { detectCameraTongue = true, mirrorCamera = true } = options;
     const video = this.videoEl;
     if (!video || video.readyState < 2 || video.videoWidth === 0) return null;
     if (video.currentTime === this.lastVideoTime) return null;
@@ -170,6 +263,7 @@ export class MediaPipeMocapTracker {
     let faceMatrix4 = null;
     let arkitScores = null;
     let handLandmarks = null;
+    let cameraTongue = null;
 
     if ((mode === 'full' || mode === 'upper') && this.poseLandmarker) {
       const pRes = this.poseLandmarker.detectForVideo(video, ts);
@@ -193,6 +287,14 @@ export class MediaPipeMocapTracker {
           arkitScores[cats[i].categoryName] = cats[i].score;
         }
       }
+      if (detectCameraTongue && fRes.faceLandmarks && fRes.faceLandmarks.length > 0 && arkitScores) {
+        cameraTongue = this._detectCameraTongue(
+          video,
+          fRes.faceLandmarks[0],
+          arkitScores.jawOpen || 0,
+          mirrorCamera
+        );
+      }
     }
 
     if (includeHands && this.handLandmarker) {
@@ -211,6 +313,7 @@ export class MediaPipeMocapTracker {
       faceMatrix4,
       arkitScores,
       handLandmarks,
+      cameraTongue,
     };
   }
 }

@@ -44,6 +44,14 @@ export const REGION_GROUPS = [
       { key: 'reg_foot_scale', label: 'Foot Size', code: 'joint-safe' },
     ],
   },
+  {
+    section: 'Tongue Proportions',
+    items: [
+      { key: 'reg_tongue_len', label: 'Tongue Length', code: 'z-out' },
+      { key: 'reg_tongue_width', label: 'Tongue Width', code: 'x-scale' },
+      { key: 'reg_tongue_thick', label: 'Tongue Thickness', code: 'y-scale' },
+    ],
+  },
 ];
 
 /**
@@ -516,6 +524,14 @@ export function randomizeState(currentState, scope = 'all', strength = 1.0, solv
     }
     for (const g of REGION_GROUPS) {
       for (const item of g.items) {
+        if (item.key.startsWith('reg_tongue_')) {
+          if (isBizarre) {
+            s[item.key] = sampleGauss(0.32, 0.9);
+          } else {
+            delete s[item.key];
+          }
+          continue;
+        }
         if (isBizarre) {
           s[item.key] = sampleGauss(0.55, regLim);
         } else if (scope === 'proportions') {

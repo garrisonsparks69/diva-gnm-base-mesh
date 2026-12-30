@@ -61,6 +61,48 @@ const ratio = bigEyeDist / baseEyeDist;
 console.log(`Head scale +1.2 -> eye joint pivot scale ratio: ${ratio.toFixed(3)}x`);
 assert.ok(ratio > 1.65 && ratio < 1.80, `Unexpected eye joint scale ratio: ${ratio}`);
 
+// 2b. Verify 8-part Painted Anatomy IDs, cornea triangle split & Tongue Proportions
+const partCounts = new Int32Array(8);
+for (let i = 0; i < solver.numVertices; i++) partCounts[solver.vertPart[i]]++;
+console.log(`Anatomy part counts [skin,sclera,iris,pupil,cornea,teeth,gums,tongue]: ${Array.from(partCounts).join(', ')}`);
+assert.equal(partCounts[0], 31750);
+assert.ok(partCounts[1] === 480 && partCounts[2] === 192 && partCounts[3] === 98, 'Eye interior parts mismatch');
+assert.equal(partCounts[4], 772, 'Cornea exterior part mismatch');
+assert.ok(partCounts[5] === 1868 && partCounts[6] === 1012, 'Teeth/gums parts mismatch');
+assert.equal(partCounts[7], 933, 'Tongue part must have 933 vertices');
+assert.equal(
+  solver.nonCorneaTriangles.length + solver.corneaTriangles.length,
+  solver.triangles.length,
+  'Cornea + non-cornea triangle split must equal full triangle count'
+);
+
+// Measure neutral vs elongated/widened tongue
+solver.evaluate(neutralIn.packedIdentity, null, false, null);
+const tongueSpan = () => {
+  let minZ = Infinity, maxZ = -Infinity, minX = Infinity, maxX = -Infinity;
+  for (let i = 0; i < solver.tongueIndices.length; i++) {
+    const v3 = solver.tongueIndices[i] * 3;
+    const x = solver.vOut[v3], z = solver.vOut[v3 + 2];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  return { len: maxZ - minZ, wid: maxX - minX, minZ };
+};
+const tBase = tongueSpan();
+const longTongueSt = createEmptyState();
+longTongueSt.sliders = { reg_tongue_len: 1.5, reg_tongue_width: 0.8, reg_tongue_thick: 0.6 };
+const longTongueIn = buildSolverInputs(longTongueSt, solver);
+solver.evaluate(longTongueIn.packedIdentity, null, false, longTongueIn.regions);
+const tLong = tongueSpan();
+console.log(
+  `Tongue proportions: len ${(tBase.len * 100).toFixed(1)}cm -> ${(tLong.len * 100).toFixed(1)}cm, wid ${(tBase.wid * 100).toFixed(1)}cm -> ${(tLong.wid * 100).toFixed(1)}cm`
+);
+assert.ok(tLong.len > tBase.len * 1.9, 'Tongue Length slider should stretch tongue forward');
+assert.ok(tLong.wid > tBase.wid * 1.3, 'Tongue Width slider should widen tongue');
+assert.ok(Math.abs(tLong.minZ - tBase.minZ) < 1e-4, 'Tongue root minZ should remain anchored in throat');
+
 // 3. Test all 4 sculpt brushes (Grab, Inflate, Clay, Smooth) + Mocap Eye/Mouth protection
 solver.clearSculptDeltas();
 solver.evaluate(neutralIn.packedIdentity, null, false, null);

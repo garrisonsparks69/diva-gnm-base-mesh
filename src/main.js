@@ -274,12 +274,37 @@ function updateMocapLoop() {
   syncSculptModeUI();
 }
 
+// Mouth & Tongue Open Preview state (Head tab sculpt/styling helper — auto-cleared on OBJ export)
+const headPreview = { jawOpen: 0, tongueOut: 0 };
+const headPreviewExpr = new Float32Array(68);
+
+function hasHeadPreview() {
+  return headPreview.jawOpen > 0.01 || headPreview.tongueOut > 0.01;
+}
+
+function clearHeadPreview() {
+  headPreview.jawOpen = 0;
+  headPreview.tongueOut = 0;
+}
+
+function getActiveHeadPreviewExpr() {
+  if (!hasHeadPreview() || !solver || !solver.expressionPack) return null;
+  const map = solver.expressionPack.nameToIndex;
+  headPreviewExpr.fill(0);
+  const iJaw = map['jaw_drop'];
+  const iTOut = map['tongue_out'];
+  if (iJaw !== undefined) headPreviewExpr[iJaw] = headPreview.jawOpen;
+  if (iTOut !== undefined) headPreviewExpr[iTOut] = headPreview.tongueOut;
+  return headPreviewExpr;
+}
+
 function evaluateAndRender(persist = true) {
   if (!solver || !viewport) return;
   const elapsed = state.pose === 'mocap' ? performance.now() * 0.001 - mocapStartSec : 0;
   const { packedIdentity, regions, rotationsBone } = buildSolverInputs(state, solver, elapsed);
   const symFlag = state.pose === 'mocap' ? false : state.symmetry;
-  solver.evaluate(packedIdentity, rotationsBone, symFlag, regions);
+  const previewExpr = getActiveHeadPreviewExpr();
+  solver.evaluate(packedIdentity, rotationsBone, symFlag, regions, previewExpr);
   viewport.updateGeometry();
 
   const m = solver.computeMetrics();
@@ -882,6 +907,82 @@ function renderBodyTab() {
 }
 
 function renderHeadTab() {
+  // 0. Mouth & Tongue Open Preview + Tongue Proportions (with Painted Anatomy!)
+  const tonguePrevSec = document.createElement('div');
+  tonguePrevSec.className = 'panel-section take-deck';
+  const tpHead = document.createElement('div');
+  tpHead.className = 'section-head';
+  tpHead.innerHTML = `<span class="section-title">Tongue & Mouth Preview</span>`;
+
+  const openBtn = document.createElement('button');
+  openBtn.type = 'button';
+  openBtn.id = 'btn-head-open-mouth';
+  openBtn.className = `section-action${hasHeadPreview() ? ' active-action' : ''}`;
+  openBtn.textContent = hasHeadPreview() ? 'Close Mouth' : 'Open Mouth & Tongue';
+  openBtn.addEventListener('click', async () => {
+    if (hasHeadPreview()) {
+      clearHeadPreview();
+      renderActiveTab();
+      evaluateAndRender(false);
+    } else {
+      try {
+        if (mocapStudio) await mocapStudio.ensureExpressionsLoaded();
+        headPreview.jawOpen = 0.72;
+        headPreview.tongueOut = 0.95;
+        setCameraFrame('head');
+        renderActiveTab();
+        evaluateAndRender(false);
+      } catch {
+        showToast('Could not load facial expression pack');
+      }
+    }
+  });
+  tpHead.appendChild(openBtn);
+  tonguePrevSec.appendChild(tpHead);
+
+  const addPreviewSlider = (id, label, key, max) => {
+    const val = headPreview[key];
+    const row = document.createElement('div');
+    row.className = 'slider-row';
+    row.innerHTML = `
+      <div class="slider-meta">
+        <div class="slider-label-wrap"><span class="slider-label">${label}</span><span class="slider-code">preview</span></div>
+        <span class="slider-val">${Math.round(val * 100)}%</span>
+      </div>
+      <div class="slider-track-wrap">
+        <div class="slider-rail"></div>
+        <div class="slider-fill" style="left:0%;width:${(val / max) * 100}%"></div>
+        <input id="${id}" class="sculpt-range" type="range" min="0" max="${max}" step="0.05" value="${val}" aria-label="${label}" />
+      </div>
+    `;
+    const inp = row.querySelector('input');
+    const valEl = row.querySelector('.slider-val');
+    const fillEl = row.querySelector('.slider-fill');
+    inp.addEventListener('input', async () => {
+      const v = parseFloat(inp.value);
+      headPreview[key] = v;
+      valEl.textContent = `${Math.round(v * 100)}%`;
+      fillEl.style.width = `${(v / max) * 100}%`;
+      openBtn.textContent = hasHeadPreview() ? 'Close Mouth' : 'Open Mouth & Tongue';
+      if (v > 0.01 && mocapStudio && !solver.expressionPack) {
+        await mocapStudio.ensureExpressionsLoaded().catch(() => {});
+      }
+      evaluateAndRender(false);
+    });
+    tonguePrevSec.appendChild(row);
+  };
+
+  addPreviewSlider('head-prev-jaw', 'Preview Jaw Open', 'jawOpen', 1.2);
+  addPreviewSlider('head-prev-tongue', 'Preview Tongue Out', 'tongueOut', 1.4);
+
+  // Direct Tongue Proportions sliders right here for instant visual feedback
+  tonguePrevSec.append(
+    createSliderControl({ key: 'reg_tongue_len', label: 'Tongue Length', code: 'z-out', type: 'region' }),
+    createSliderControl({ key: 'reg_tongue_width', label: 'Tongue Width', code: 'x-scale', type: 'region' }),
+    createSliderControl({ key: 'reg_tongue_thick', label: 'Tongue Thickness', code: 'y-scale', type: 'region' })
+  );
+  elDrawerBody.appendChild(tonguePrevSec);
+
   const sec = document.createElement('div');
   sec.className = 'panel-section';
   const head = document.createElement('div');
@@ -903,12 +1004,17 @@ function renderHeadTab() {
   resetBtn.className = 'section-action';
   resetBtn.textContent = 'Reset';
   resetBtn.addEventListener('click', () => {
+    clearHeadPreview();
     const keys = [
+      'reg_tongue_len',
+      'reg_tongue_width',
+      'reg_tongue_thick',
       ...Array.from({ length: solver.counts.face }, (_, i) => `face_${i}`),
       ...Array.from({ length: solver.counts.eyes }, (_, i) => `eyes_${i}`),
       ...Array.from({ length: solver.counts.hand }, (_, i) => `hand_${i}`),
     ];
     clearSliderKeys(keys);
+    renderActiveTab();
   });
 
   actions.append(frameBtn, resetBtn);
@@ -993,10 +1099,14 @@ function updateExportSummary() {
 }
 
 function openExportModal() {
-  // Pause live mocap camera, take playback, or Rig preview so OBJ exports clean A/T bind pose
+  // Pause live mocap camera, take playback, Rig preview, or Mouth Preview so OBJ exports clean bind pose
   if (mocapStudio && mocapStudio.isControllingPose()) {
     mocapStudio.stopCamera();
     mocapStudio.stopPlayback();
+  }
+  if (hasHeadPreview()) {
+    clearHeadPreview();
+    if (activeTab === 'head') renderActiveTab();
   }
   if (state.pose === 'mocap') {
     state.pose = 'apose';
@@ -1274,6 +1384,7 @@ function wireUIEvents() {
   // Reset All
   document.getElementById('btn-reset-all').addEventListener('click', () => {
     pushUndo(captureSnapshot());
+    clearHeadPreview();
     state = createEmptyState();
     if (solver) solver.clearSculptDeltas();
     activeArchetype = 'neutral';
@@ -1424,9 +1535,17 @@ async function init() {
         updateMocapLoop();
         if (!isDriving) evaluateAndRender(false);
       },
-      evaluateFrame: (rotationsBone, openxrWeights, rootTranslation) => {
+      evaluateFrame: (rotationsBone, openxrWeights, rootTranslation, pupilDilation = 0) => {
         const { packedIdentity, regions } = buildSolverInputs(state, solver);
-        solver.evaluate(packedIdentity, rotationsBone, false, regions, openxrWeights, rootTranslation);
+        solver.evaluate(
+          packedIdentity,
+          rotationsBone,
+          false,
+          regions,
+          openxrWeights,
+          rootTranslation,
+          pupilDilation
+        );
         viewport.updateGeometry();
       },
       showToast,

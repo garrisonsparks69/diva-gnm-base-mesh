@@ -74,6 +74,7 @@ export class MocapStudioController {
     this.recordAudio = true;
     this.trackHands = false;
     this.voiceLipSyncBoost = true;
+    this.detectCameraTongue = true;
     this.smoothing = 0.55;
     this.countdownSec = 3; // 0 | 3 | 5
     this.slateName = 'Scene 01';
@@ -86,6 +87,8 @@ export class MocapStudioController {
     this.isCountdown = false;
     this.isRecording = false;
     this._countdownTimer = null;
+    this.lastArkitScores = null;
+    this.manualTongue = { out: 0, lockedOut: 0, x: 0, y: 0 };
 
     // Takes library & playback state
     this.takes = [];
@@ -195,27 +198,70 @@ export class MocapStudioController {
   }
 
   /**
+   * Apply manual Tongue Touch Pad directly when camera/playback is idle so users
+   * can test-drive tongue controls immediately with zero setup.
+   */
+  async _applyManualTonguePreview() {
+    if (this.cameraActive || this.playing) return;
+    try {
+      const pack = await this.ensureExpressionsLoaded();
+      const map = pack.nameToIndex;
+      this._tmpExpr.fill(0);
+      const fc = this.retargeter.faceConfig;
+      const tGain = fc.tongueGain * Math.max(0.75, fc.gain * 0.75);
+      const mt = this.manualTongue;
+      const set = (nm, v) => {
+        const i = map[nm];
+        if (i !== undefined && v > 0.005) this._tmpExpr[i] = Math.min(3.0, v * tGain);
+      };
+      set('tongue_out', mt.out);
+      if (mt.x < 0) set('tongue_right', -mt.x);
+      if (mt.x > 0) set('tongue_left', mt.x);
+      if (mt.y < 0) set('tongue_up', -mt.y);
+      if (mt.y > 0) set('tongue_down', mt.y);
+
+      const tOutIdx = map['tongue_out'];
+      const jawIdx = map['jaw_drop'];
+      if (tOutIdx !== undefined && jawIdx !== undefined && this._tmpExpr[tOutIdx] > 0.1) {
+        this._tmpExpr[jawIdx] = Math.min(1.15, this._tmpExpr[tOutIdx] * 0.55);
+      }
+      this.evaluateFrame(null, this._tmpExpr, null, 0);
+    } catch {
+      // Ignore network error during live preview
+    }
+  }
+
+  /**
    * Called once per animation frame by main.js when Mocap/Take playback is driving the rig.
    */
   tick(nowSec) {
     // 1. Live camera tracking & recording
     if (this.cameraActive) {
-      const det = this.tracker.detectFrame(this.captureMode, this.trackHands);
+      const mirrorCamera = this.facingMode === 'user';
+      const det = this.tracker.detectFrame(this.captureMode, this.trackHands, {
+        detectCameraTongue: this.detectCameraTongue,
+        mirrorCamera,
+      });
       if (det) {
+        if (det.arkitScores) this.lastArkitScores = det.arkitScores;
+        const voiceFormants = this.voice.getSpeechFormants();
         const res = this.retargeter.processFrame({
           timeSec: nowSec,
           mode: this.captureMode,
-          mirrorCamera: this.facingMode === 'user',
+          mirrorCamera,
           poseWorldLandmarks: det.poseWorldLandmarks,
           poseImageLandmarks: det.poseImageLandmarks,
           faceMatrix4: det.faceMatrix4,
           arkitScores: det.arkitScores,
           handLandmarks: det.handLandmarks,
           voiceLevel: this.voice.level,
+          voiceFormants,
           voiceLipSyncBoost: this.voiceLipSyncBoost,
+          cameraTongue: det.cameraTongue,
+          manualTongue: this.manualTongue,
         });
 
-        this.evaluateFrame(res.rotations, res.expressions, res.translation);
+        this.evaluateFrame(res.rotations, res.expressions, res.translation, res.pupilDilation);
 
         if (this.isRecording) {
           this.recorder.pushFrame(res.rotations, res.translation, res.expressions);
@@ -799,7 +845,7 @@ export class MocapStudioController {
     modeSec.appendChild(modeGrid);
 
     // Toggles
-    const addToggle = (title, desc, checked, onChange) => {
+    const addToggle = (parent, title, desc, checked, onChange) => {
       const lbl = document.createElement('label');
       lbl.className = 'inline-toggle-card';
       lbl.style.marginTop = '8px';
@@ -808,30 +854,281 @@ export class MocapStudioController {
         <input type="checkbox" class="switch-input" ${checked ? 'checked' : ''} />
       `;
       lbl.querySelector('input').addEventListener('change', (e) => onChange(e.target.checked));
-      modeSec.appendChild(lbl);
+      parent.appendChild(lbl);
     };
 
-    addToggle('Record Synced Voice (.WAV)', 'Captures uncompressed PCM audio with your take', this.recordAudio, async (v) => {
+    const addFactorSlider = (parent, id, label, value, min, max, step, onChange) => {
+      const row = document.createElement('div');
+      row.className = 'slider-row';
+      row.style.marginTop = '8px';
+      const pct = ((value - min) / (max - min)) * 100;
+      row.innerHTML = `
+        <div class="slider-meta">
+          <div class="slider-label-wrap"><span class="slider-label">${label}</span></div>
+          <span class="slider-val">${value.toFixed(2)}×</span>
+        </div>
+        <div class="slider-track-wrap">
+          <div class="slider-rail"></div>
+          <div class="slider-fill" style="left:0%;width:${pct}%"></div>
+          <input id="${id}" class="sculpt-range" type="range" min="${min}" max="${max}" step="${step}" value="${value}" aria-label="${label}" />
+        </div>
+      `;
+      const inp = row.querySelector('input');
+      const valEl = row.querySelector('.slider-val');
+      const fillEl = row.querySelector('.slider-fill');
+      inp.addEventListener('input', () => {
+        const v = parseFloat(inp.value);
+        valEl.textContent = `${v.toFixed(2)}×`;
+        fillEl.style.width = `${((v - min) / (max - min)) * 100}%`;
+        onChange(v);
+      });
+      parent.appendChild(row);
+    };
+
+    // 4. Expressive Face & Neutral Calibration Section
+    const fc = this.retargeter.faceConfig;
+    const faceSec = document.createElement('div');
+    faceSec.className = 'panel-section';
+    const isCal = this.retargeter.hasNeutralCalibration();
+    faceSec.innerHTML = `<div class="section-head"><span class="section-title">Expressive Face & Calibration</span><span id="cal-status-badge" class="slider-code">${isCal ? 'Calibrated' : 'Default'}</span></div>`;
+
+    const calRow = document.createElement('div');
+    calRow.className = 'cal-btn-row';
+
+    const btnCal = document.createElement('button');
+    btnCal.type = 'button';
+    btnCal.id = 'btn-calibrate-neutral';
+    btnCal.className = `sym-action-btn${isCal ? ' active-chip' : ''}`;
+    btnCal.textContent = isCal ? 'Re-Zero My Face' : 'Zero My Face (Neutral)';
+    btnCal.addEventListener('click', () => {
+      if (!this.lastArkitScores) {
+        this.showToast('Start Camera first and look straight ahead to calibrate');
+        return;
+      }
+      this.retargeter.calibrateNeutral(this.lastArkitScores);
+      this.showToast('Neutral face calibrated — resting bias removed');
+      this.render();
+    });
+
+    const btnClearCal = document.createElement('button');
+    btnClearCal.type = 'button';
+    btnClearCal.id = 'btn-clear-cal';
+    btnClearCal.className = 'sym-action-btn';
+    btnClearCal.textContent = 'Clear Cal';
+    btnClearCal.disabled = !isCal;
+    btnClearCal.addEventListener('click', () => {
+      this.retargeter.clearNeutralCalibration();
+      this.showToast('Cleared neutral face calibration');
+      this.render();
+    });
+
+    calRow.append(btnCal, btnClearCal);
+    faceSec.appendChild(calRow);
+
+    addFactorSlider(faceSec, 'mocap-gain-inp', 'Expressiveness (Global Gain)', fc.gain, 0.5, 3.0, 0.05, (v) => {
+      this.retargeter.setFaceConfig({ gain: v });
+      if (!this.cameraActive && !this.playing && this.manualTongue.out > 0.01) this._applyManualTonguePreview();
+    });
+
+    addToggle(faceSec, 'Punchy Expressive Curve', 'Lifts subtle brow/mouth moves for hyper-unreal read', fc.punchyCurve, (v) => {
+      this.retargeter.setFaceConfig({ punchyCurve: v });
+    });
+
+    addToggle(faceSec, 'Wink & Asymmetry Boost', 'Sharpens single-eye winks, smirks, and one-brow raises', fc.winkBoost > 0.01, (v) => {
+      this.retargeter.setFaceConfig({ winkBoost: v ? 0.70 : 0 });
+    });
+
+    addToggle(faceSec, 'Camera Tongue Detector', 'Reads inner-mouth pixels when jaw opens to drive tongue', this.detectCameraTongue, (v) => {
+      this.detectCameraTongue = v;
+    });
+
+    addToggle(faceSec, 'Speech-Formant Audio Lip-Sync', 'FFT vowel & sibilant bands drive jaw, lips & tongue', this.voiceLipSyncBoost && fc.formantLipSync, (v) => {
+      this.voiceLipSyncBoost = v;
+      this.retargeter.setFaceConfig({ formantLipSync: v });
+    });
+
+    const regDetails = document.createElement('details');
+    regDetails.className = 'pca-details';
+    regDetails.style.marginTop = '10px';
+    regDetails.innerHTML = `<summary>Per-Region Gains & Secondary Life</summary>`;
+
+    addFactorSlider(regDetails, 'gain-brow-inp', 'Brows Gain', fc.browGain, 0.5, 3.0, 0.05, (v) => {
+      this.retargeter.setFaceConfig({ browGain: v });
+    });
+    addFactorSlider(regDetails, 'gain-eye-inp', 'Eyes & Lids Gain', fc.eyeGain, 0.5, 3.0, 0.05, (v) => {
+      this.retargeter.setFaceConfig({ eyeGain: v });
+    });
+    addFactorSlider(regDetails, 'gain-mouth-inp', 'Mouth & Cheeks Gain', fc.mouthGain, 0.5, 3.0, 0.05, (v) => {
+      this.retargeter.setFaceConfig({ mouthGain: v });
+    });
+    addFactorSlider(regDetails, 'gain-jaw-inp', 'Jaw Gain', fc.jawGain, 0.5, 3.0, 0.05, (v) => {
+      this.retargeter.setFaceConfig({ jawGain: v });
+    });
+    addFactorSlider(regDetails, 'gain-tongue-inp', 'Tongue Gain', fc.tongueGain, 0.5, 3.0, 0.05, (v) => {
+      this.retargeter.setFaceConfig({ tongueGain: v });
+      if (!this.cameraActive && !this.playing && this.manualTongue.out > 0.01) this._applyManualTonguePreview();
+    });
+    addToggle(regDetails, 'Blink Snap (12 Hz)', 'Fast eye-blink filter prevents sluggish half-blinks', fc.blinkSnap, (v) => {
+      this.retargeter.setFaceConfig({ blinkSnap: v });
+    });
+    addToggle(regDetails, 'Eyelid-Follows-Gaze', 'Upper & lower lids track vertical eye look naturally', fc.eyelidFollowGaze, (v) => {
+      this.retargeter.setFaceConfig({ eyelidFollowGaze: v });
+    });
+    addToggle(regDetails, 'Dynamic Pupil Dilation', 'Dilates GNM pupils on wide-eye surprise & voice peaks', fc.pupilDilation, (v) => {
+      this.retargeter.setFaceConfig({ pupilDilation: v });
+    });
+
+    faceSec.appendChild(regDetails);
+    el.appendChild(faceSec);
+
+    // 5. Interactive Tongue Touch Pad (live puppet during capture OR instant preview)
+    const tongueSec = document.createElement('div');
+    tongueSec.className = 'panel-section';
+    tongueSec.innerHTML = `<div class="section-head"><span class="section-title">Tongue Touch Pad</span><span class="slider-code">Drag XY · Live Puppet</span></div>`;
+
+    const padLayout = document.createElement('div');
+    padLayout.className = 'tongue-pad-layout';
+
+    const pad = document.createElement('div');
+    pad.id = 'mocap-tongue-pad';
+    pad.className = 'tongue-pad';
+    pad.setAttribute('role', 'slider');
+    pad.setAttribute('aria-label', 'Tongue XY touch pad');
+    pad.innerHTML = `
+      <div class="tongue-pad-cross-h"></div>
+      <div class="tongue-pad-cross-v"></div>
+      <span class="tongue-pad-lbl top">UP</span>
+      <span class="tongue-pad-lbl bot">DN</span>
+      <span class="tongue-pad-lbl lft">L</span>
+      <span class="tongue-pad-lbl rgt">R</span>
+      <div id="mocap-tongue-puck" class="tongue-puck"></div>
+    `;
+    const puck = pad.querySelector('#mocap-tongue-puck');
+    const syncPuck = () => {
+      puck.style.left = `${50 + this.manualTongue.x * 42}%`;
+      puck.style.top = `${50 + this.manualTongue.y * 42}%`;
+      pad.classList.toggle('active', this.manualTongue.out > 0.05);
+    };
+    syncPuck();
+
+    let padPtr = null;
+    const updatePadFromEvent = (e) => {
+      const rect = pad.getBoundingClientRect();
+      const nx = Math.max(-1, Math.min(1, ((e.clientX - rect.left) / rect.width) * 2 - 1));
+      const ny = Math.max(-1, Math.min(1, ((e.clientY - rect.top) / rect.height) * 2 - 1));
+      this.manualTongue.x = nx;
+      this.manualTongue.y = ny;
+      this.manualTongue.out = Math.max(this.manualTongue.lockedOut, 0.95);
+      syncPuck();
+      this._applyManualTonguePreview();
+    };
+
+    pad.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      padPtr = e.pointerId;
+      pad.setPointerCapture(e.pointerId);
+      updatePadFromEvent(e);
+    });
+    pad.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== padPtr) return;
+      updatePadFromEvent(e);
+    });
+    const endPad = (e) => {
+      if (e.pointerId !== padPtr) return;
+      padPtr = null;
+      this.manualTongue.x = 0;
+      this.manualTongue.y = 0;
+      this.manualTongue.out = this.manualTongue.lockedOut;
+      syncPuck();
+      this._applyManualTonguePreview();
+    };
+    pad.addEventListener('pointerup', endPad);
+    pad.addEventListener('pointercancel', endPad);
+
+    const padSide = document.createElement('div');
+    padSide.className = 'tongue-pad-side';
+
+    const extRow = document.createElement('div');
+    extRow.className = 'slider-row';
+    const loPct = (this.manualTongue.lockedOut / 1.5) * 100;
+    extRow.innerHTML = `
+      <div class="slider-meta">
+        <div class="slider-label-wrap"><span class="slider-label">Hold Tongue Out</span></div>
+        <span id="tongue-out-val" class="slider-val">${Math.round(this.manualTongue.lockedOut * 100)}%</span>
+      </div>
+      <div class="slider-track-wrap">
+        <div class="slider-rail"></div>
+        <div id="tongue-out-fill" class="slider-fill" style="left:0%;width:${loPct}%"></div>
+        <input id="mocap-tongue-out" class="sculpt-range" type="range" min="0" max="1.5" step="0.05" value="${this.manualTongue.lockedOut}" aria-label="Hold tongue out" />
+      </div>
+    `;
+    const extInp = extRow.querySelector('#mocap-tongue-out');
+    const extVal = extRow.querySelector('#tongue-out-val');
+    const extFill = extRow.querySelector('#tongue-out-fill');
+    extInp.addEventListener('input', () => {
+      const v = parseFloat(extInp.value);
+      this.manualTongue.lockedOut = v;
+      this.manualTongue.out = v;
+      extVal.textContent = `${Math.round(v * 100)}%`;
+      extFill.style.width = `${(v / 1.5) * 100}%`;
+      syncPuck();
+      this._applyManualTonguePreview();
+    });
+
+    const quickRow = document.createElement('div');
+    quickRow.className = 'cal-btn-row';
+    const btnStick = document.createElement('button');
+    btnStick.type = 'button';
+    btnStick.id = 'btn-tongue-stick';
+    btnStick.className = `sym-action-btn${this.manualTongue.lockedOut >= 0.8 ? ' active-chip' : ''}`;
+    btnStick.textContent = this.manualTongue.lockedOut >= 0.8 ? 'Retract' : 'Stick Out';
+    btnStick.addEventListener('click', () => {
+      const next = this.manualTongue.lockedOut >= 0.8 ? 0 : 1.05;
+      this.manualTongue.lockedOut = next;
+      this.manualTongue.out = next;
+      this.manualTongue.x = 0;
+      this.manualTongue.y = 0;
+      extInp.value = String(next);
+      extVal.textContent = `${Math.round(next * 100)}%`;
+      extFill.style.width = `${(next / 1.5) * 100}%`;
+      btnStick.textContent = next >= 0.8 ? 'Retract' : 'Stick Out';
+      btnStick.classList.toggle('active-chip', next >= 0.8);
+      syncPuck();
+      this._applyManualTonguePreview();
+    });
+
+    const btnFrameHead = document.createElement('button');
+    btnFrameHead.type = 'button';
+    btnFrameHead.className = 'sym-action-btn';
+    btnFrameHead.textContent = 'Frame Face';
+    btnFrameHead.addEventListener('click', () => {
+      this.viewport.frameCamera('head', 'front', false);
+    });
+
+    quickRow.append(btnStick, btnFrameHead);
+    padSide.append(extRow, quickRow);
+    padLayout.append(pad, padSide);
+    tongueSec.appendChild(padLayout);
+    el.appendChild(tongueSec);
+
+    // Camera & Tracking toggles
+    addToggle(modeSec, 'Record Synced Voice (.WAV)', 'Captures uncompressed PCM audio with your take', this.recordAudio, async (v) => {
       this.recordAudio = v;
       if (this.cameraActive) await this.startCamera();
       this.render();
     });
 
-    addToggle('Use Rear Camera (Tripod)', 'Switches to back lens without selfie mirroring', this.facingMode === 'environment', async (v) => {
+    addToggle(modeSec, 'Use Rear Camera (Tripod)', 'Switches to back lens without selfie mirroring', this.facingMode === 'environment', async (v) => {
       this.facingMode = v ? 'environment' : 'user';
       if (this.cameraActive) await this.startCamera();
       this.render();
     });
 
-    addToggle('Track Finger Curls (Hands)', 'Adds MediaPipe hand tracking (heavier on older phones)', this.trackHands, async (v) => {
+    addToggle(modeSec, 'Track Finger Curls (Hands)', 'Adds MediaPipe hand tracking (heavier on older phones)', this.trackHands, async (v) => {
       this.trackHands = v;
       if (this.cameraActive && v) {
         await this.tracker.ensureModels(this.captureMode, true);
       }
-    });
-
-    addToggle('Voice Lip-Sync Jaw Boost', 'Boosts jaw_drop from mic volume on distant full-body shots', this.voiceLipSyncBoost, (v) => {
-      this.voiceLipSyncBoost = v;
     });
 
     // Smoothing slider
@@ -864,7 +1161,7 @@ export class MocapStudioController {
     demoBtn.id = 'btn-create-demo-take';
     demoBtn.className = 'ghost-btn btn-lg';
     demoBtn.style.marginTop = '12px';
-    demoBtn.textContent = 'Generate 4s Test Take (Body + Face + Audio)';
+    demoBtn.textContent = 'Generate 4s Test Take (Body + Face + Tongue + Audio)';
     demoBtn.addEventListener('click', () => this.createDemoTake());
     modeSec.appendChild(demoBtn);
 

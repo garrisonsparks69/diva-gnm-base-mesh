@@ -219,8 +219,10 @@ export class GNMBodySolver {
       }
     }
 
-    // Derive render triangles
+    // Derive render triangles (full, plus non-cornea / cornea split for Painted Anatomy)
     this.triangles = new Uint32Array(this.numQuads * 6);
+    const nonCornea = [];
+    const cornea = [];
     for (let q = 0; q < this.numQuads; q++) {
       const q4 = q * 4;
       const t6 = q * 6;
@@ -234,7 +236,22 @@ export class GNMBodySolver {
       this.triangles[t6 + 3] = a;
       this.triangles[t6 + 4] = c;
       this.triangles[t6 + 5] = d;
+      const tile = this.quadTiles[q];
+      if (tile === 2 || tile === 4) {
+        cornea.push(a, b, c, a, c, d);
+      } else {
+        nonCornea.push(a, b, c, a, c, d);
+      }
     }
+    this.nonCorneaTriangles = new Uint32Array(nonCornea);
+    this.corneaTriangles = new Uint32Array(cornea);
+
+    // Collect tongue vertex indices (vertPart === 7) for direct tongue proportion sliders
+    const tongueVerts = [];
+    for (let v = 0; v < this.numVertices; v++) {
+      if (this.vertPart[v] === 7) tongueVerts.push(v);
+    }
+    this.tongueIndices = new Uint16Array(tongueVerts);
 
     // Deduplicated quad-edge index buffer & quad 1-ring adjacency for Smooth brush
     this.quadEdgeIndices = this._buildQuadEdgeIndices();
@@ -635,6 +652,34 @@ export class GNMBodySolver {
       scaleBoneRadial(rw.rShin, 'right_knee', 'right_foot', regions.reg_shin_girth);
     }
 
+    // 3b. Tongue Proportions (applied before head scale so tongue stays locked inside giant/tiny heads)
+    if (
+      this.tongueIndices.length > 0 &&
+      (regions.reg_tongue_len || regions.reg_tongue_width || regions.reg_tongue_thick)
+    ) {
+      const tIdx = this.tongueIndices;
+      const tCount = tIdx.length;
+      let minZ = Infinity;
+      let sumX = 0, sumY = 0;
+      for (let i = 0; i < tCount; i++) {
+        const v3 = tIdx[i] * 3;
+        sumX += vb[v3];
+        sumY += vb[v3 + 1];
+        if (vb[v3 + 2] < minZ) minZ = vb[v3 + 2];
+      }
+      const avgX = sumX / tCount;
+      const avgY = sumY / tCount;
+      const sLen = regions.reg_tongue_len ? Math.pow(2.0, regions.reg_tongue_len * 0.72) : 1.0;
+      const sWid = regions.reg_tongue_width ? Math.pow(2.0, regions.reg_tongue_width * 0.58) : 1.0;
+      const sThk = regions.reg_tongue_thick ? Math.pow(2.0, regions.reg_tongue_thick * 0.58) : 1.0;
+      for (let i = 0; i < tCount; i++) {
+        const v3 = tIdx[i] * 3;
+        if (sWid !== 1.0) vb[v3] = avgX + (vb[v3] - avgX) * sWid;
+        if (sThk !== 1.0) vb[v3 + 1] = avgY + (vb[v3 + 1] - avgY) * sThk;
+        if (sLen !== 1.0) vb[v3 + 2] = minZ + (vb[v3 + 2] - minZ) * sLen;
+      }
+    }
+
     // 4. Uniform joint-aligned part scales (Head, Hands, Feet)
     if (regions.reg_head_scale) {
       scaleAroundJoint(rw.head, rw.jointSets.head, 'head', regions.reg_head_scale);
@@ -668,7 +713,7 @@ export class GNMBodySolver {
    * Evaluate 3D vertices for packed identity vector [numIdentity],
    * optional bone-aligned rotations [64 * 3], optional symmetry mode,
    * optional regional anatomical proportions, optional OpenXR 68 facial
-   * expression weights, and optional root translation [3].
+   * expression weights, optional root translation [3], and optional pupil dilation.
    */
   evaluate(
     packedIdentity,
@@ -676,7 +721,8 @@ export class GNMBodySolver {
     enforceSymmetry = false,
     regions = null,
     openxrWeights = null,
-    rootTranslation = null
+    rootTranslation = null,
+    pupilDilation = 0
   ) {
     const V = this.numVertices;
     const J = this.numControlJoints;
@@ -722,10 +768,13 @@ export class GNMBodySolver {
       }
     }
 
-    // Apply OpenXR facial expressions BEFORE regional head scaling so giant/tiny
-    // stylized heads scale facial deformation cleanly around the head joint
+    // Apply OpenXR facial expressions & pupil dilation BEFORE regional head scaling so
+    // giant/tiny stylized heads scale facial deformation cleanly around the head joint
     if (openxrWeights && this.expressionPack) {
       this.expressionPack.applyToVertices(openxrWeights, this.vBind);
+    }
+    if (pupilDilation && this.expressionPack) {
+      this.expressionPack.applyPupilDilation(pupilDilation, this.vBind);
     }
 
     // Apply mocap-compatible regional proportions

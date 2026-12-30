@@ -235,8 +235,13 @@ export function createDemoPerformanceTake(solver, exprPack, takeNumber = 1) {
   const iBlinkR = idxOf('eyes_closed_r');
   const iBrowL = idxOf('inner_brow_raiser_l');
   const iBrowR = idxOf('inner_brow_raiser_r');
+  const iOutBrowR = idxOf('outer_brow_raiser_r');
   const iPuckerL = idxOf('lip_pucker_l');
   const iPuckerR = idxOf('lip_pucker_r');
+  const iTongueOut = idxOf('tongue_out');
+  const iTongueL = idxOf('tongue_left');
+  const iTongueR = idxOf('tongue_right');
+  const iTongueUp = idxOf('tongue_up');
 
   for (let f = 0; f < frameCount; f++) {
     const t = f / fps;
@@ -247,26 +252,39 @@ export function createDemoPerformanceTake(solver, exprPack, takeNumber = 1) {
     translations[f * 3 + 1] = Math.abs(Math.sin(t * 2.1)) * 0.025;
 
     const eOff = f * E;
-    // Rhythmic speech-like jaw + lip modulation
+    // Playful tongue-out waggle window (t = 1.6s .. 2.75s)
+    const tongueWin =
+      t >= 1.55 && t <= 2.80
+        ? Math.sin(((t - 1.55) / 1.25) * Math.PI)
+        : 0;
+    const tongueOut = Math.min(1.25, tongueWin * 1.35);
+    const waggle = Math.sin((t - 1.55) * 10.5);
+
+    // Rhythmic speech-like jaw + lip modulation (with jaw clearance during tongue out)
     const talkEnv = Math.max(0, Math.sin(t * 9.5) * 0.5 + 0.5) * Math.max(0, Math.sin(t * 2.4));
-    if (iJaw >= 0) expressions[eOff + iJaw] = talkEnv * 0.62;
-    if (iPuckerL >= 0) expressions[eOff + iPuckerL] = Math.max(0, Math.cos(t * 6.0)) * 0.35;
-    if (iPuckerR >= 0) expressions[eOff + iPuckerR] = Math.max(0, Math.cos(t * 6.0)) * 0.35;
+    if (iJaw >= 0) expressions[eOff + iJaw] = Math.max(talkEnv * 0.68, tongueOut * 0.62);
+    if (iPuckerL >= 0) expressions[eOff + iPuckerL] = Math.max(0, Math.cos(t * 6.0)) * 0.35 * (1 - tongueWin * 0.7);
+    if (iPuckerR >= 0) expressions[eOff + iPuckerR] = Math.max(0, Math.cos(t * 6.0)) * 0.35 * (1 - tongueWin * 0.7);
+
+    if (iTongueOut >= 0) expressions[eOff + iTongueOut] = tongueOut;
+    if (iTongueL >= 0) expressions[eOff + iTongueL] = Math.max(0, waggle) * tongueWin * 0.85;
+    if (iTongueR >= 0) expressions[eOff + iTongueR] = Math.max(0, -waggle) * tongueWin * 0.85;
+    if (iTongueUp >= 0) expressions[eOff + iTongueUp] = Math.max(0, Math.cos((t - 1.55) * 6.5)) * tongueWin * 0.35;
 
     // Smile & brow lift
-    const smile = 0.25 + 0.45 * (0.5 + 0.5 * Math.sin(t * 1.5 - 0.5));
+    const smile = 0.25 + 0.5 * (0.5 + 0.5 * Math.sin(t * 1.5 - 0.5));
     if (iSmileL >= 0) expressions[eOff + iSmileL] = smile;
     if (iSmileR >= 0) expressions[eOff + iSmileR] = smile;
-    const brow = Math.max(0, Math.sin(t * 2.2)) * 0.55;
+    const brow = Math.max(0, Math.sin(t * 2.2)) * 0.72;
     if (iBrowL >= 0) expressions[eOff + iBrowL] = brow;
     if (iBrowR >= 0) expressions[eOff + iBrowR] = brow;
 
-    // Natural eye blinks at t=1.2s and t=3.1s
-    const blink =
-      Math.exp(-Math.pow((t - 1.2) / 0.06, 2)) +
-      Math.exp(-Math.pow((t - 3.1) / 0.06, 2));
-    if (iBlinkL >= 0) expressions[eOff + iBlinkL] = Math.min(1, blink);
-    if (iBlinkR >= 0) expressions[eOff + iBlinkR] = Math.min(1, blink);
+    // Cheeky asymmetric left wink at t=0.85s + full blink at t=3.15s
+    const winkL = Math.exp(-Math.pow((t - 0.85) / 0.14, 2));
+    const blinkAll = Math.exp(-Math.pow((t - 3.15) / 0.06, 2));
+    if (iBlinkL >= 0) expressions[eOff + iBlinkL] = Math.min(1.1, winkL * 1.05 + blinkAll);
+    if (iBlinkR >= 0) expressions[eOff + iBlinkR] = Math.min(1.0, blinkAll);
+    if (iOutBrowR >= 0) expressions[eOff + iOutBrowR] = Math.min(1.1, winkL * 0.9 + brow * 0.5);
   }
 
   // Synthesize gentle voice-cadence reference WAV synced to jaw motion

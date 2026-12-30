@@ -6,6 +6,7 @@ import { GNMBodySolver } from '../src/gnm/solver.js';
 import { OpenXRExpressionPack } from '../src/gnm/expressions.js';
 import { ARCHETYPE_PRESETS, createEmptyState } from '../src/gnm/controls.js';
 import { GNMMocapRetargeter, mat3ToAxisAngle } from '../src/mocap/retarget.js';
+import { analyzeMouthPixels } from '../src/mocap/tracker.js';
 import { createDemoPerformanceTake, getTrimmedTakeData } from '../src/mocap/takes.js';
 import {
   buildAnimatedTakeGLB,
@@ -141,6 +142,106 @@ const res2 = retargeter.processFrame({
 const rArmMag2 = Math.hypot(res2.rotations[rArmIdx], res2.rotations[rArmIdx + 1], res2.rotations[rArmIdx + 2]);
 assert.ok(rArmMag2 > rArmMag1 * 0.9, `Brief occlusion snapped arm to zero (${rArmMag1} -> ${rArmMag2})`);
 console.log('Retargeter, SO(3) orthonormalization, selfie mirror & occlusion hold passed');
+
+// 2b. Verify Pupil Dilation, Neutral Calibration, Wink Boost, Eyelid-Gaze, Formants & Tongue
+assert.ok(exprPack.pupilShape && exprPack.pupilShape.count === 256, 'pupils_000 shape must pack 256 vertices');
+solver.evaluate(null, null, false, null, null, null, 0);
+const basePupilVerts = new Float32Array(solver.vOut);
+solver.evaluate(null, null, false, null, null, null, 1.8);
+let maxPupilDelta = 0;
+for (let i = 0; i < exprPack.pupilShape.count; i++) {
+  const v3 = exprPack.pupilShape.indices[i] * 3;
+  const d = Math.hypot(
+    solver.vOut[v3] - basePupilVerts[v3],
+    solver.vOut[v3 + 1] - basePupilVerts[v3 + 1],
+    solver.vOut[v3 + 2] - basePupilVerts[v3 + 2]
+  );
+  if (d > maxPupilDelta) maxPupilDelta = d;
+}
+assert.ok(maxPupilDelta > 0.001, `Pupil dilation must deform pupil ring >1mm (max=${(maxPupilDelta * 1000).toFixed(3)}mm)`);
+
+// Neutral Calibration ("Zero My Face") subtracts resting face bias
+const exprRet = new GNMMocapRetargeter(solver);
+const resting = { browInnerUp: 0.28, mouthSmileLeft: 0.24, mouthSmileRight: 0.22, jawOpen: 0.12 };
+exprRet.calibrateNeutral(resting);
+assert.equal(exprRet.hasNeutralCalibration(), true);
+const calRes = exprRet.processFrame({
+  timeSec: 0.1,
+  mode: 'face',
+  mirrorCamera: false,
+  arkitScores: resting,
+});
+assert.ok(
+  calRes.expressions[exprPack.nameToIndex['inner_brow_raiser_l']] < 0.20,
+  'Calibrated resting brow bias should be near-zero'
+);
+exprRet.clearNeutralCalibration();
+assert.equal(exprRet.hasNeutralCalibration(), false);
+
+// Wink & L/R Asymmetry Boost + Eyelid-Follows-Gaze + Dynamic Pupil Dilation
+const winkRet = new GNMMocapRetargeter(solver);
+winkRet.setFaceConfig({ gain: 1.5, winkBoost: 0.7, punchyCurve: true, eyelidFollowGaze: true, pupilDilation: true });
+const winkRes = winkRet.processFrame({
+  timeSec: 0.1,
+  mode: 'face',
+  mirrorCamera: false,
+  arkitScores: {
+    eyeBlinkLeft: 0.68,
+    eyeBlinkRight: 0.28,
+    eyeWideRight: 0.7,
+    eyeLookUpRight: 0.6,
+    browInnerUp: 0.5,
+  },
+});
+const blinkL = winkRes.expressions[exprPack.nameToIndex['eyes_closed_l']];
+const blinkR = winkRes.expressions[exprPack.nameToIndex['eyes_closed_r']];
+const lidUpR = winkRes.expressions[exprPack.nameToIndex['upper_lid_raiser_r']];
+assert.ok(blinkL > 1.0 && blinkL / Math.max(0.01, blinkR) > 2.2, `Wink boost failed: L=${blinkL}, R=${blinkR}`);
+assert.ok(lidUpR > 1.0, `Eyelid-follows-gaze + eyeWide failed: upper_lid_raiser_r=${lidUpR}`);
+assert.ok(winkRes.pupilDilation > 0.5, `Wide eye + brow raise should dilate pupils: ${winkRes.pupilDilation}`);
+
+// Speech-Formant 3-band Lip-Sync + Manual Tongue Touch Pad + Auto Jaw Clearance
+const formRet = new GNMMocapRetargeter(solver);
+const formRes = formRet.processFrame({
+  timeSec: 0.1,
+  mode: 'face',
+  mirrorCamera: false,
+  arkitScores: {},
+  voiceLevel: 0.6,
+  voiceFormants: { level: 0.6, lowVowel: 0.85, midVowel: 0.7, sibilant: 0.65 },
+  voiceLipSyncBoost: true,
+  manualTongue: { out: 1.0, x: 0.8, y: -0.5 },
+});
+assert.ok(formRes.expressions[exprPack.nameToIndex['jaw_drop']] > 0.7, 'Low vowel formant should open jaw');
+assert.ok(formRes.expressions[exprPack.nameToIndex['lip_funneler_lt']] > 0.4, 'Low vowel formant should funnel lips');
+assert.ok(formRes.expressions[exprPack.nameToIndex['lip_stretcher_l']] > 0.5, 'Mid vowel formant should stretch lips');
+assert.ok(formRes.expressions[exprPack.nameToIndex['upper_lip_raiser_l']] > 0.3, 'Sibilant formant should raise upper lip');
+assert.ok(formRes.expressions[exprPack.nameToIndex['tongue_out']] > 1.1, 'Manual tongue pad should drive tongue_out');
+assert.ok(formRes.expressions[exprPack.nameToIndex['tongue_left']] > 0.8, 'Manual tongue pad +X should drive tongue_left');
+assert.ok(formRes.expressions[exprPack.nameToIndex['tongue_up']] > 0.5, 'Manual tongue pad -Y should drive tongue_up');
+
+// Inner-Mouth Camera Tongue Pixel Detector (dark mouth vs white teeth vs pink tongue)
+const W = 24, H = 16;
+const darkMouth = new Uint8Array(W * H * 4);
+for (let i = 0; i < W * H; i++) { darkMouth[i * 4] = 28; darkMouth[i * 4 + 1] = 18; darkMouth[i * 4 + 2] = 18; darkMouth[i * 4 + 3] = 255; }
+assert.equal(analyzeMouthPixels(darkMouth, W, H, true).out, 0, 'Dark empty mouth must not trigger tongue');
+
+const whiteTeeth = new Uint8Array(W * H * 4);
+for (let i = 0; i < W * H; i++) { whiteTeeth[i * 4] = 235; whiteTeeth[i * 4 + 1] = 230; whiteTeeth[i * 4 + 2] = 220; whiteTeeth[i * 4 + 3] = 255; }
+assert.equal(analyzeMouthPixels(whiteTeeth, W, H, true).out, 0, 'White teeth must not trigger tongue');
+
+const pinkTongue = new Uint8Array(darkMouth);
+for (let y = 4; y < 14; y++) {
+  for (let x = 2; x < 14; x++) {
+    const o = (y * W + x) * 4;
+    pinkTongue[o] = 215; pinkTongue[o + 1] = 95; pinkTongue[o + 2] = 105; pinkTongue[o + 3] = 255;
+  }
+}
+const camT = analyzeMouthPixels(pinkTongue, W, H, true);
+assert.ok(camT.out > 0.35 && camT.left > camT.right, `Pink tongue left ROI should detect out & left: ${JSON.stringify(camT)}`);
+console.log(
+  `Expressive Face & Tongue verified: winkRatio=${(blinkL / Math.max(0.01, blinkR)).toFixed(2)}x, pupilDil=${winkRes.pupilDilation.toFixed(2)}, camTongueOut=${camT.out.toFixed(2)}`
+);
 
 // 3. Verify Euler ZXY decomposition roundtrip (Rz * Rx * Ry == R)
 const testR = [

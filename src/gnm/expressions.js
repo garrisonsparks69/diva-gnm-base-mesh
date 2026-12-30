@@ -76,6 +76,16 @@ export class OpenXRExpressionPack {
       indices: new Uint16Array(arrayBuffer, payloadStart + s.idxOffset, s.count),
       deltas: new Int16Array(arrayBuffer, payloadStart + s.delOffset, s.count * 3),
     }));
+
+    this.pupilShape = header.pupilShape
+      ? {
+          name: header.pupilShape.name,
+          count: header.pupilShape.count,
+          scale: header.pupilShape.scale,
+          indices: new Uint16Array(arrayBuffer, payloadStart + header.pupilShape.idxOffset, header.pupilShape.count),
+          deltas: new Int16Array(arrayBuffer, payloadStart + header.pupilShape.delOffset, header.pupilShape.count * 3),
+        }
+      : null;
   }
 
   /**
@@ -104,6 +114,28 @@ export class OpenXRExpressionPack {
   }
 
   /**
+   * Apply GNM's native pupil dilation blendshape (pupils_000) driven by wide-eye
+   * surprise / vocal intensity.
+   */
+  applyPupilDilation(dilation, vBind) {
+    if (!this.pupilShape || !dilation) return;
+    const d = Math.max(-1.5, Math.min(2.5, dilation));
+    if (d < 1e-4 && d > -1e-4) return;
+    const sh = this.pupilShape;
+    const ws = d * sh.scale;
+    const idx = sh.indices;
+    const del = sh.deltas;
+    const cnt = sh.count;
+    for (let i = 0; i < cnt; i++) {
+      const v3 = idx[i] * 3;
+      const d3 = i * 3;
+      vBind[v3]     += ws * del[d3];
+      vBind[v3 + 1] += ws * del[d3 + 1];
+      vBind[v3 + 2] += ws * del[d3 + 2];
+    }
+  }
+
+  /**
    * Convert 68-channel OpenXR weights -> exact 383-dim GNM Body PCA expression vector.
    */
   toGnmPca383(weights68) {
@@ -126,7 +158,7 @@ export class OpenXRExpressionPack {
    * When mirrorLR=true (front selfie camera mirror mode), Left/Right facial
    * asymmetries swap so the avatar mirrors the performer like a real mirror.
    */
-  mapArkitToOpenXR(arkitMap, out68 = new Float32Array(this.numExpressions), mirrorLR = false) {
+  mapArkitToOpenXR(arkitMap, out68 = new Float32Array(this.numExpressions), mirrorLR = false, maxVal = 3.0) {
     out68.fill(0);
     const swapName = (name) => {
       if (!mirrorLR) return name;
@@ -137,7 +169,7 @@ export class OpenXRExpressionPack {
     const g = (name) => arkitMap[swapName(name)] || 0;
     const set = (oxrName, val) => {
       const idx = this.nameToIndex[oxrName];
-      if (idx !== undefined) out68[idx] = Math.max(0, Math.min(1.25, val));
+      if (idx !== undefined) out68[idx] = Math.max(0, Math.min(maxVal, val));
     };
 
     // Brows

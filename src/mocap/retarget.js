@@ -208,23 +208,116 @@ export class GNMMocapRetargeter {
     this.rotFilter = new OneEuroArrayFilter(solver.numControlJoints * 3, 2.2, 0.12);
     this.transFilter = new OneEuroArrayFilter(3, 1.8, 0.05);
     this.exprFilter = new OneEuroArrayFilter(68, 3.2, 0.15);
+    this.blinkFilter = new OneEuroArrayFilter(2, 12.0, 0.35); // Snappy ~12 Hz eye blink filter
+    this.pupilFilter = new OneEuroArrayFilter(1, 3.0, 0.12);
 
     this.rawRot = new Float32Array(solver.numControlJoints * 3);
     this.rawTrans = new Float32Array(3);
     this.rawExpr = new Float32Array(68);
+    this.rawBlink = new Float32Array(2);
+    this.rawPupil = new Float32Array(1);
     this.outRot = new Float32Array(solver.numControlJoints * 3);
     this.outTrans = new Float32Array(3);
     this.outExpr = new Float32Array(68);
+    this.outBlink = new Float32Array(2);
+    this.outPupil = new Float32Array(1);
     this.baseHipCenter = null;
+
+    // Hyper-expressive face capture controls
+    this.faceConfig = {
+      gain: 1.35,             // Global Expressiveness (0.5 .. 3.0)
+      punchyCurve: true,      // Mid-range S/power curve lift for expressive read
+      winkBoost: 0.70,        // L/R asymmetry boost for winks, smirks, one-brow raises
+      browGain: 1.45,         // Per-region amplification (0.5 .. 3.0)
+      eyeGain: 1.25,
+      mouthGain: 1.35,
+      jawGain: 1.20,
+      tongueGain: 1.50,
+      blinkSnap: true,        // Fast 12Hz smoothing on eyes_closed_l/r
+      eyelidFollowGaze: true, // Vertical eye gaze couples upper/lower eyelids
+      pupilDilation: true,    // Wide-eye / surprise / voice pupil dilation
+      formantLipSync: true,   // 3-band WebAudio FFT formant lip-sync
+    };
+
+    // Neutral resting face calibration baseline ("Zero My Face")
+    this.neutralBaseline = null;
+    this._exprMetaPack = null;
+    this._exprRegion = null;
+    this._asymPairs = [];
+    this._blinkIdxL = -1;
+    this._blinkIdxR = -1;
+  }
+
+  setFaceConfig(partial) {
+    Object.assign(this.faceConfig, partial);
+  }
+
+  calibrateNeutral(arkitScores) {
+    if (!arkitScores) return false;
+    const base = Object.create(null);
+    for (const k of Object.keys(arkitScores)) {
+      base[k] = arkitScores[k] || 0;
+    }
+    this.neutralBaseline = base;
+    return true;
+  }
+
+  clearNeutralCalibration() {
+    this.neutralBaseline = null;
+  }
+
+  hasNeutralCalibration() {
+    return this.neutralBaseline !== null;
+  }
+
+  _ensureExprMetadata(pack) {
+    if (!pack || this._exprMetaPack === pack) return;
+    this._exprMetaPack = pack;
+    const names = pack.expressionNames;
+    const reg = new Uint8Array(names.length); // 0=brow, 1=eye, 2=mouth, 3=jaw, 4=tongue
+    for (let i = 0; i < names.length; i++) {
+      const nm = names[i];
+      if (nm.includes('brow')) reg[i] = 0;
+      else if (nm.startsWith('eyes_') || nm.includes('lid_')) reg[i] = 1;
+      else if (nm.startsWith('jaw_')) reg[i] = 3;
+      else if (nm.startsWith('tongue_')) reg[i] = 4;
+      else reg[i] = 2;
+    }
+    this._exprRegion = reg;
+
+    const map = pack.nameToIndex;
+    const pairNames = [
+      ['eyes_closed_l', 'eyes_closed_r'],
+      ['outer_brow_raiser_l', 'outer_brow_raiser_r'],
+      ['brow_lowerer_l', 'brow_lowerer_r'],
+      ['lip_corner_puller_l', 'lip_corner_puller_r'],
+      ['lip_corner_depressor_l', 'lip_corner_depressor_r'],
+      ['cheek_raiser_l', 'cheek_raiser_r'],
+      ['nose_wrinkler_l', 'nose_wrinkler_r'],
+      ['upper_lip_raiser_l', 'upper_lip_raiser_r'],
+    ];
+    this._asymPairs = [];
+    for (const [lName, rName] of pairNames) {
+      const li = map[lName];
+      const ri = map[rName];
+      if (li !== undefined && ri !== undefined) this._asymPairs.push([li, ri]);
+    }
+    this._blinkIdxL = map['eyes_closed_l'] ?? -1;
+    this._blinkIdxR = map['eyes_closed_r'] ?? -1;
   }
 
   reset() {
     this.rotFilter.reset();
     this.transFilter.reset();
     this.exprFilter.reset();
+    this.blinkFilter.reset();
+    this.pupilFilter.reset();
     this.rawRot.fill(0);
     this.rawTrans.fill(0);
     this.rawExpr.fill(0);
+    this.rawBlink.fill(0);
+    this.rawPupil.fill(0);
+    this.outPupil.fill(0);
     this.baseHipCenter = null;
     this._lastPoseSec = -10;
     this._lastFaceSec = -10;
@@ -267,6 +360,7 @@ export class GNMMocapRetargeter {
     this.rotFilter.minCutoff = minCut;
     this.transFilter.minCutoff = Math.max(0.8, minCut * 0.8);
     this.exprFilter.minCutoff = minCut * 1.4;
+    this.blinkFilter.minCutoff = 14.0 - level * 4.5; // Always crisp 9.5..14 Hz
   }
 
   _writeBoneLocalFromWorld(jointName, RlocalWorld, maxRad = 2.6) {
@@ -306,7 +400,10 @@ export class GNMMocapRetargeter {
     arkitScores = null,
     handLandmarks = null,
     voiceLevel = 0,
+    voiceFormants = null,
     voiceLipSyncBoost = false,
+    cameraTongue = null,
+    manualTongue = null,
   }) {
     if (this._lastMode !== mode) {
       // Zero inactive regions when switching capture modes cleanly
@@ -441,7 +538,11 @@ export class GNMMocapRetargeter {
       this.rawTrans[2] *= 0.92;
     }
 
-    // 2. Head Rotation & Facial Expressions from MediaPipe FaceLandmarker
+    // 2. Head Rotation & Hyper-Expressive Facial Capture
+    const fc = this.faceConfig;
+    const pack = this.solver.expressionPack;
+    if (pack) this._ensureExprMetadata(pack);
+
     if (faceMatrix4 && faceMatrix4.length === 16) {
       this._lastFaceSec = timeSec;
       const m = faceMatrix4;
@@ -466,36 +567,187 @@ export class GNMMocapRetargeter {
       this._decayJoints(['neck', 'head', 'left_eye', 'right_eye'], 0.9);
     }
 
-    if (arkitScores && this.solver.expressionPack) {
+    if (arkitScores && pack) {
       this._lastFaceSec = timeSec;
-      this.solver.expressionPack.mapArkitToOpenXR(arkitScores, this.rawExpr, mirrorCamera);
 
-      // Drive GNM left_eye / right_eye joints cleanly (respecting mirrorCamera!)
+      // 2a. Neutral Face Calibration ("Zero My Face") baseline subtraction
+      let calibrated = arkitScores;
+      if (this.neutralBaseline) {
+        calibrated = Object.create(null);
+        for (const k of Object.keys(arkitScores)) {
+          const base = this.neutralBaseline[k] || 0;
+          calibrated[k] = Math.max(0, (arkitScores[k] || 0) - base * 0.85);
+        }
+      }
+
+      pack.mapArkitToOpenXR(calibrated, this.rawExpr, mirrorCamera, 3.0);
+
+      // 2b. Eyelid-follows-gaze coupling (vertical eye look adjusts upper/lower lids)
+      const map = pack.nameToIndex;
+      if (fc.eyelidFollowGaze) {
+        const addC = (name, delta) => {
+          const i = map[name];
+          if (i !== undefined && delta > 0) this.rawExpr[i] += delta;
+        };
+        const ldL = this.rawExpr[map['eyes_look_down_l']] || 0;
+        const ldR = this.rawExpr[map['eyes_look_down_r']] || 0;
+        const luL = this.rawExpr[map['eyes_look_up_l']] || 0;
+        const luR = this.rawExpr[map['eyes_look_up_r']] || 0;
+        addC('eyes_closed_l', ldL * 0.28);
+        addC('eyes_closed_r', ldR * 0.28);
+        addC('upper_lid_raiser_l', luL * 0.35);
+        addC('upper_lid_raiser_r', luR * 0.35);
+      }
+
+      // 2c. Wink & L/R Asymmetry Enhancer (sharpens winks, smirks, single-brow raises)
+      if (fc.winkBoost > 0.01) {
+        const wb = fc.winkBoost;
+        for (let p = 0; p < this._asymPairs.length; p++) {
+          const [li, ri] = this._asymPairs[p];
+          const a = this.rawExpr[li];
+          const b = this.rawExpr[ri];
+          const diff = Math.abs(a - b);
+          if (diff > 0.06) {
+            const isBlink = li === this._blinkIdxL;
+            const boost = diff * wb * 0.70;
+            const sub = diff * wb * (isBlink ? 0.72 : 0.45);
+            if (a > b) {
+              this.rawExpr[li] = a + boost;
+              this.rawExpr[ri] = Math.max(0, b - sub);
+            } else {
+              this.rawExpr[ri] = b + boost;
+              this.rawExpr[li] = Math.max(0, a - sub);
+            }
+          }
+        }
+      }
+
+      // 2d. Punchy mid-range curve + global & per-region gains
+      const regionGains = [fc.browGain, fc.eyeGain, fc.mouthGain, fc.jawGain, fc.tongueGain];
+      const regTable = this._exprRegion;
+      const globalGain = fc.gain;
+      const useCurve = fc.punchyCurve;
+      for (let i = 0; i < this.rawExpr.length; i++) {
+        let v = this.rawExpr[i];
+        if (v <= 1e-4) continue;
+        if (useCurve && v < 1.0) {
+          v = Math.pow(v, 0.78);
+        }
+        const rGain = regTable ? regionGains[regTable[i]] : 1.0;
+        const maxLim = i === this._blinkIdxL || i === this._blinkIdxR ? 1.35 : 3.0;
+        this.rawExpr[i] = Math.min(maxLim, v * rGain * globalGain);
+      }
+
+      // 2e. Drive GNM left_eye / right_eye joints cleanly (respecting mirrorCamera!)
       const g = (name) => {
-        if (!mirrorCamera) return arkitScores[name] || 0;
-        if (name.endsWith('Left')) return arkitScores[name.slice(0, -4) + 'Right'] || 0;
-        if (name.endsWith('Right')) return arkitScores[name.slice(0, -5) + 'Left'] || 0;
-        return arkitScores[name] || 0;
+        if (!mirrorCamera) return calibrated[name] || 0;
+        if (name.endsWith('Left')) return calibrated[name.slice(0, -4) + 'Right'] || 0;
+        if (name.endsWith('Right')) return calibrated[name.slice(0, -5) + 'Left'] || 0;
+        return calibrated[name] || 0;
       };
-      const yawL = (g('eyeLookOutLeft') - g('eyeLookInLeft')) * 0.38;
-      const pitchL = (g('eyeLookDownLeft') - g('eyeLookUpLeft')) * 0.30;
-      const yawR = (g('eyeLookInRight') - g('eyeLookOutRight')) * 0.38;
-      const pitchR = (g('eyeLookDownRight') - g('eyeLookUpRight')) * 0.30;
+      const yawL = (g('eyeLookOutLeft') - g('eyeLookInLeft')) * 0.42;
+      const pitchL = (g('eyeLookDownLeft') - g('eyeLookUpLeft')) * 0.34;
+      const yawR = (g('eyeLookInRight') - g('eyeLookOutRight')) * 0.42;
+      const pitchR = (g('eyeLookDownRight') - g('eyeLookUpRight')) * 0.34;
 
       const leIdx = this.jm['left_eye'] * 3;
       const reIdx = this.jm['right_eye'] * 3;
       if (leIdx >= 0) { this.rawRot[leIdx + 1] = pitchL; this.rawRot[leIdx + 2] = yawL; }
       if (reIdx >= 0) { this.rawRot[reIdx + 1] = pitchR; this.rawRot[reIdx + 2] = yawR; }
+
+      // 2f. Dynamic Pupil Dilation (wide-eye surprise + brow raise + vocal intensity)
+      if (fc.pupilDilation) {
+        const wide = 0.5 * (g('eyeWideLeft') + g('eyeWideRight'));
+        const squint = 0.5 * (g('eyeSquintLeft') + g('eyeSquintRight'));
+        const browUp = g('browInnerUp');
+        const targetPupil = wide * 1.45 + browUp * 0.75 + voiceLevel * 0.55 - squint * 0.45;
+        this.rawPupil[0] = Math.max(-0.8, Math.min(2.0, targetPupil * Math.min(1.5, globalGain)));
+      } else {
+        this.rawPupil[0] = 0;
+      }
     } else if (timeSec - this._lastFaceSec > 0.5) {
       for (let i = 0; i < this.rawExpr.length; i++) this.rawExpr[i] *= 0.88;
+      this.rawPupil[0] *= 0.88;
     }
 
-    // Optional voice-driven jaw boost
-    if (voiceLipSyncBoost && voiceLevel > 0.04 && this.solver.expressionPack) {
-      const jawIdx = this.solver.expressionPack.nameToIndex['jaw_drop'];
-      if (jawIdx !== undefined) {
-        const audioJaw = Math.min(0.85, (voiceLevel - 0.04) * 2.1);
-        this.rawExpr[jawIdx] = Math.max(this.rawExpr[jawIdx], audioJaw);
+    // 2g. Speech-Formant 3-Band Audio Lip-Sync (or RMS fallback)
+    if (voiceLipSyncBoost && pack) {
+      const map = pack.nameToIndex;
+      const maxInto = (name, val) => {
+        const idx = map[name];
+        if (idx !== undefined && val > 0.01) {
+          this.rawExpr[idx] = Math.min(3.0, Math.max(this.rawExpr[idx], val));
+        }
+      };
+
+      if (fc.formantLipSync && voiceFormants) {
+        const lv = (voiceFormants.lowVowel || 0) * fc.jawGain;
+        const mv = (voiceFormants.midVowel || 0) * fc.mouthGain;
+        const sb = (voiceFormants.sibilant || 0) * fc.mouthGain;
+        if (lv > 0.03) {
+          maxInto('jaw_drop', Math.min(1.4, lv * 0.95));
+          maxInto('lip_funneler_lt', lv * 0.52);
+          maxInto('lip_funneler_lb', lv * 0.52);
+          maxInto('lip_funneler_rt', lv * 0.52);
+          maxInto('lip_funneler_rb', lv * 0.52);
+        }
+        if (mv > 0.03) {
+          maxInto('lip_stretcher_l', mv * 0.62);
+          maxInto('lip_stretcher_r', mv * 0.62);
+          maxInto('lip_corner_puller_l', mv * 0.34);
+          maxInto('lip_corner_puller_r', mv * 0.34);
+        }
+        if (sb > 0.03) {
+          maxInto('upper_lip_raiser_l', sb * 0.44);
+          maxInto('upper_lip_raiser_r', sb * 0.44);
+          maxInto('lower_lip_depressor_l', sb * 0.44);
+          maxInto('lower_lip_depressor_r', sb * 0.44);
+          maxInto('tongue_up', sb * 0.32);
+        }
+      } else if (voiceLevel > 0.04) {
+        const audioJaw = Math.min(1.15, (voiceLevel - 0.04) * 2.1 * fc.jawGain);
+        maxInto('jaw_drop', audioJaw);
+      }
+    }
+
+    // 2h. Camera Inner-Mouth Tongue Detector + Interactive On-Screen Tongue Touch Pad
+    if (pack && (cameraTongue || manualTongue)) {
+      const map = pack.nameToIndex;
+      const tGain = fc.tongueGain * Math.max(0.75, fc.gain * 0.75);
+      const mergeTongue = (name, val) => {
+        const idx = map[name];
+        if (idx !== undefined && val > 0.005) {
+          this.rawExpr[idx] = Math.min(3.0, Math.max(this.rawExpr[idx], val * tGain));
+        }
+      };
+
+      if (cameraTongue && cameraTongue.out > 0.02) {
+        mergeTongue('tongue_out', cameraTongue.out);
+        mergeTongue('tongue_left', cameraTongue.left);
+        mergeTongue('tongue_right', cameraTongue.right);
+        mergeTongue('tongue_up', cameraTongue.up);
+        mergeTongue('tongue_down', cameraTongue.down);
+      }
+
+      if (manualTongue && (manualTongue.out > 0.01 || Math.abs(manualTongue.x) > 0.01 || Math.abs(manualTongue.y) > 0.01)) {
+        const mOut = Math.max(0, manualTongue.out || 0);
+        const mx = manualTongue.x || 0; // -1 left .. +1 right (viewer perspective)
+        const my = manualTongue.y || 0; // -1 up .. +1 down
+        mergeTongue('tongue_out', mOut);
+        if (mx < 0) mergeTongue('tongue_right', -mx);
+        if (mx > 0) mergeTongue('tongue_left', mx);
+        if (my < 0) mergeTongue('tongue_up', -my);
+        if (my > 0) mergeTongue('tongue_down', my);
+      }
+
+      // Auto mouth-clearance assist: open jaw slightly when tongue extends so it passes cleanly through lips
+      const tOutIdx = map['tongue_out'];
+      const jawIdx = map['jaw_drop'];
+      if (tOutIdx !== undefined && jawIdx !== undefined) {
+        const tOut = this.rawExpr[tOutIdx];
+        if (tOut > 0.20) {
+          this.rawExpr[jawIdx] = Math.max(this.rawExpr[jawIdx], Math.min(1.15, tOut * 0.45));
+        }
       }
     }
 
@@ -512,15 +764,25 @@ export class GNMMocapRetargeter {
       }
     }
 
-    // 4. Adaptive 1-Euro smoothing
+    // 4. Adaptive 1-Euro smoothing (+ dedicated snappy 12 Hz Blink Snap filter)
     this.rotFilter.filter(this.rawRot, timeSec, this.outRot);
     this.transFilter.filter(this.rawTrans, timeSec, this.outTrans);
     this.exprFilter.filter(this.rawExpr, timeSec, this.outExpr);
+    this.pupilFilter.filter(this.rawPupil, timeSec, this.outPupil);
+
+    if (fc.blinkSnap && this._blinkIdxL >= 0 && this._blinkIdxR >= 0) {
+      this.rawBlink[0] = this.rawExpr[this._blinkIdxL];
+      this.rawBlink[1] = this.rawExpr[this._blinkIdxR];
+      this.blinkFilter.filter(this.rawBlink, timeSec, this.outBlink);
+      this.outExpr[this._blinkIdxL] = this.outBlink[0];
+      this.outExpr[this._blinkIdxR] = this.outBlink[1];
+    }
 
     return {
       rotations: this.outRot,
       translation: this.outTrans,
       expressions: this.outExpr,
+      pupilDilation: this.outPupil[0],
     };
   }
 

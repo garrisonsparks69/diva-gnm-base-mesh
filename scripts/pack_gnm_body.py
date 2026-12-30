@@ -168,13 +168,16 @@ def main() -> None:
     )
     packed_j_basis = j_id_basis[packed_original_indices].astype(np.float32)  # (N_id, 64, 3)
 
-    # Also store per-vertex skin-region flag (for viewport material tinting: skin/eye/teeth/tongue)
-    # 0=skin, 1=eye_int, 2=eye_ext, 3=teeth, 4=tongue
+    # Per-vertex fine-grained anatomy part ID for Painted Anatomy viewport & mocap safety:
+    # 0=skin, 1=sclera, 2=iris, 3=pupil, 4=cornea(eye_exterior), 5=teeth, 6=gums, 7=tongue
     vert_part = np.zeros(num_verts, dtype=np.uint8)
-    vert_part[vg_mask(("left_eye", "&eye_interiors")) | vg_mask(("right_eye", "&eye_interiors"))] = 1
-    vert_part[vg_mask(("left_eye", "&eye_exteriors")) | vg_mask(("right_eye", "&eye_exteriors"))] = 2
-    vert_part[vg_mask(("upper_teeth_and_gums", "lower_teeth_and_gums"))] = 3
-    vert_part[vg_mask(("tongue",))] = 4
+    vert_part[vg_mask(("scleras",))] = 1
+    vert_part[vg_mask(("irises",))] = 2
+    vert_part[vg_mask(("pupils",))] = 3
+    vert_part[vg_mask(("eye_exteriors",))] = 4
+    vert_part[vg_mask(("gums",))] = 6
+    vert_part[vg_mask(("teeth",))] = 5
+    vert_part[vg_mask(("tongue",))] = 7
 
     # --- 4. Assemble binary payload ---
     payload = bytearray()

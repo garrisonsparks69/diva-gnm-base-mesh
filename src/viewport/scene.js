@@ -77,9 +77,14 @@ export class SculptViewport {
       this._camAnim = null;
     });
 
-    // Procedural studio matcaps
+    // Procedural studio matcaps + Painted Anatomy (vertex colors over chalk matcap)
     this.matcaps = createSculptMatcaps();
     this.materials = {
+      anatomy: new THREE.MeshMatcapMaterial({
+        matcap: this.matcaps.chalk,
+        vertexColors: true,
+        side: THREE.FrontSide,
+      }),
       clay: new THREE.MeshMatcapMaterial({
         matcap: this.matcaps.clay,
         side: THREE.FrontSide,
@@ -98,21 +103,68 @@ export class SculptViewport {
       }),
     };
 
+    // Sculptural Painted Anatomy vertex colors indexed by 8-part anatomy ID
+    // 0=skin, 1=sclera, 2=iris, 3=pupil, 4=cornea, 5=teeth, 6=gums, 7=tongue
+    const PART_RGB = [
+      [0.87, 0.67, 0.58], // 0 skin: warm studio sculptural clay-peach
+      [0.97, 0.96, 0.95], // 1 sclera: clean eye white
+      [0.30, 0.48, 0.42], // 2 iris: sculptural deep sage-hazel
+      [0.03, 0.03, 0.04], // 3 pupil: jet black
+      [0.92, 0.96, 1.00], // 4 cornea (rendered on corneaMesh in anatomy mode)
+      [0.96, 0.94, 0.88], // 5 teeth: warm ivory
+      [0.76, 0.38, 0.42], // 6 gums: soft anatomical rose
+      [0.88, 0.33, 0.39], // 7 tongue: vivid coral-pink
+    ];
+    const vertColors = new Float32Array(solver.numVertices * 3);
+    const vp = solver.vertPart;
+    for (let i = 0; i < solver.numVertices; i++) {
+      const rgb = PART_RGB[vp[i]] || PART_RGB[0];
+      vertColors[i * 3] = rgb[0];
+      vertColors[i * 3 + 1] = rgb[1];
+      vertColors[i * 3 + 2] = rgb[2];
+    }
+
     // Main character mesh geometry (shares solver vOut / vNorm buffers directly)
     this.geometry = new THREE.BufferGeometry();
     this.posAttr = new THREE.BufferAttribute(solver.vOut, 3);
     this.posAttr.setUsage(THREE.DynamicDrawUsage);
     this.normAttr = new THREE.BufferAttribute(solver.vNorm, 3);
     this.normAttr.setUsage(THREE.DynamicDrawUsage);
+    this.colorAttr = new THREE.BufferAttribute(vertColors, 3);
     this.geometry.setAttribute('position', this.posAttr);
     this.geometry.setAttribute('normal', this.normAttr);
-    this.geometry.setIndex(new THREE.BufferAttribute(solver.triangles, 1));
+    this.geometry.setAttribute('color', this.colorAttr);
+
+    this.fullIndexAttr = new THREE.BufferAttribute(solver.triangles, 1);
+    this.nonCorneaIndexAttr = new THREE.BufferAttribute(solver.nonCorneaTriangles, 1);
+    this.geometry.setIndex(this.nonCorneaIndexAttr);
     // Generous static bounding sphere so raycasting works on 3m hyper-unreal giants without recomputing every stamp
     this.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 1.2, 0), 6.0);
 
-    this.mesh = new THREE.Mesh(this.geometry, this.materials.clay);
+    this.shadingMode = 'anatomy';
+    this.mesh = new THREE.Mesh(this.geometry, this.materials.anatomy);
     this.mesh.frustumCulled = false;
     this.scene.add(this.mesh);
+
+    // Subtle glossy cornea overlay (visible only in Painted Anatomy mode so irises/pupils shine through)
+    this.corneaGeo = new THREE.BufferGeometry();
+    this.corneaGeo.setAttribute('position', this.posAttr);
+    this.corneaGeo.setAttribute('normal', this.normAttr);
+    this.corneaGeo.setIndex(new THREE.BufferAttribute(solver.corneaTriangles, 1));
+    this.corneaMat = new THREE.MeshMatcapMaterial({
+      matcap: this.matcaps.chalk,
+      color: 0xdff2ff,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+    });
+    this.corneaMesh = new THREE.Mesh(this.corneaGeo, this.corneaMat);
+    this.corneaMesh.frustumCulled = false;
+    this.corneaMesh.renderOrder = 1;
+    this.corneaMesh.visible = true;
+    this.scene.add(this.corneaMesh);
 
     // True quad-edge wireframe overlay
     this.wireGeo = new THREE.BufferGeometry();
@@ -491,10 +543,16 @@ export class SculptViewport {
     this.shadingMode = mode;
     this.mesh.material = this.materials[mode];
 
+    const isAnat = mode === 'anatomy';
     const isSilh = mode === 'silhouette';
+    this.geometry.setIndex(isAnat ? this.nonCorneaIndexAttr : this.fullIndexAttr);
+    this.corneaMesh.visible = isAnat;
+
     this.plinthGroup.visible = !isSilh;
-    this.wireMat.color.setHex(mode === 'clay' ? 0x1a120e : mode === 'chalk' ? 0x26262a : 0x121418);
-    this.wireMat.opacity = isSilh ? 0.0 : mode === 'chalk' ? 0.20 : 0.26;
+    this.wireMat.color.setHex(
+      mode === 'clay' || isAnat ? 0x1a120e : mode === 'chalk' ? 0x26262a : 0x121418
+    );
+    this.wireMat.opacity = isSilh ? 0.0 : mode === 'chalk' || isAnat ? 0.20 : 0.26;
     this.wireLines.visible = this.showWireframe && !isSilh;
   }
 

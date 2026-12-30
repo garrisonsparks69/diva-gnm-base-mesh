@@ -72,6 +72,8 @@ export class VoiceRecorder {
     this.ctx = null;
     this.stream = null;
     this.source = null;
+    this.analyser = null;
+    this.fftBins = null;
     this.processor = null;
     this.muteGain = null;
     this.recording = false;
@@ -80,6 +82,7 @@ export class VoiceRecorder {
     this.totalSamples = 0;
     this.sampleRate = 48000;
     this.level = 0; // live smoothed RMS 0..1
+    this._formants = { level: 0, lowVowel: 0, midVowel: 0, sibilant: 0 };
   }
 
   /**
@@ -119,6 +122,13 @@ export class VoiceRecorder {
     this.stream = mediaStream;
     this.source = this.ctx.createMediaStreamSource(mediaStream);
 
+    // Lightweight 512-FFT AnalyserNode for 3-band speech-formant lip-sync
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 512;
+    this.analyser.smoothingTimeConstant = 0.55;
+    this.fftBins = new Uint8Array(this.analyser.frequencyBinCount);
+    this.source.connect(this.analyser);
+
     // 2048-sample buffer works reliably across iOS Safari & Android Chrome
     this.processor = this.ctx.createScriptProcessor(2048, 1, 1);
     this.muteGain = this.ctx.createGain();
@@ -144,6 +154,46 @@ export class VoiceRecorder {
     this.muteGain.connect(this.ctx.destination);
     this.hasMic = true;
     return true;
+  }
+
+  /**
+   * Extract normalized 3-band speech formant energies for expressive lip-sync:
+   *  - lowVowel (200-750 Hz): open vowels ("ah/oh/oo") -> jaw_drop + lip_funneler
+   *  - midVowel (900-2400 Hz): bright vowels ("ee/eh") -> lip_stretcher + smile
+   *  - sibilant (3000-7500 Hz): fricatives ("s/sh/f/th") -> lip raise/depress + tongue_up
+   */
+  getSpeechFormants() {
+    if (!this.hasMic || !this.analyser || !this.fftBins) {
+      this._formants.level = this.level;
+      this._formants.lowVowel *= 0.8;
+      this._formants.midVowel *= 0.8;
+      this._formants.sibilant *= 0.8;
+      return this._formants;
+    }
+    this.analyser.getByteFrequencyData(this.fftBins);
+    const binHz = (this.sampleRate || 48000) / (this.analyser.fftSize || 512);
+    const bins = this.fftBins;
+    const maxBin = bins.length - 1;
+
+    const band = (loHz, hiHz, floor, span) => {
+      const i0 = Math.max(1, Math.floor(loHz / binHz));
+      const i1 = Math.min(maxBin, Math.ceil(hiHz / binHz));
+      if (i1 < i0) return 0;
+      let sum = 0;
+      for (let i = i0; i <= i1; i++) sum += bins[i];
+      const norm = sum / ((i1 - i0 + 1) * 255);
+      return Math.max(0, Math.min(1, (norm - floor) / span));
+    };
+
+    const low = band(200, 750, 0.16, 0.52);
+    const mid = band(900, 2400, 0.13, 0.46);
+    const sib = band(3000, 7500, 0.10, 0.42);
+
+    this._formants.level = this.level;
+    this._formants.lowVowel = this._formants.lowVowel * 0.45 + low * 0.55;
+    this._formants.midVowel = this._formants.midVowel * 0.45 + mid * 0.55;
+    this._formants.sibilant = this._formants.sibilant * 0.45 + sib * 0.55;
+    return this._formants;
   }
 
   startRecording() {
@@ -175,12 +225,15 @@ export class VoiceRecorder {
 
   _disconnectNodes() {
     try {
+      if (this.analyser) this.analyser.disconnect();
       if (this.processor) this.processor.disconnect();
       if (this.source) this.source.disconnect();
       if (this.muteGain) this.muteGain.disconnect();
     } catch {
       // Ignore cleanup errors
     }
+    this.analyser = null;
+    this.fftBins = null;
     this.processor = null;
     this.source = null;
     this.muteGain = null;
