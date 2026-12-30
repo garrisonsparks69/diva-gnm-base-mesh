@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#141519" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Diva GNM Base Mesh — Mobile Character Creator for Blender</title>
+    <meta
+      name="description"
+      content="Diva GNM Base Mesh: mobile-first full-body 3D character base sculpt creator powered by Google GNM Body v4 with hyper-unreal proportions, touch sculpting, symmetry, and mocap-ready quad Blender OBJ export."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e37c42' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect width='24' height='24' rx='5' fill='%2316181d' stroke='none'/%3E%3Ccircle cx='12' cy='5.5' r='2.3'/%3E%3Cpath d='M5.5 11l6.5-1.5 6.5 1.5M12 9.5v5.5M9.5 20.5l2.5-5.5 2.5 5.5'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <script type="module" crossorigin src="./assets/index-CjJXcDQv.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BncOSyZ0.css">
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Top Studio Bar -->
+      <header class="top-bar">
+        <div class="brand-cluster">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="5" r="2.5" />
+              <path d="M5 10.5l7-1.5 7 1.5" />
+              <path d="M12 9v6" />
+              <path d="M9.5 21l2.5-6 2.5 6" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>Diva GNM Base Mesh</h1>
+            <span id="live-metrics" class="metrics-readout" title="Live height and artist head-ratio">171 cm · 6.8h</span>
+          </div>
+        </div>
+
+        <div class="top-actions">
+          <div class="segmented-pose" role="group" aria-label="Pose and mocap test">
+            <button id="btn-pose-apose" class="seg-btn active" type="button" data-pose="apose" title="A-Pose (bind)">A</button>
+            <button id="btn-pose-tpose" class="seg-btn" type="button" data-pose="tpose" title="T-Pose">T</button>
+            <button id="btn-pose-mocap" class="seg-btn" type="button" data-pose="mocap" title="Live GNM 88-joint mocap articulation test">Rig</button>
+          </div>
+
+          <button
+            id="btn-symmetry"
+            class="icon-pill-btn"
+            type="button"
+            aria-pressed="true"
+            title="Live X-mirror symmetry"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="3" x2="12" y2="21" stroke-dasharray="2.5 2.5" />
+              <polyline points="8 7 3 12 8 17" />
+              <polyline points="16 7 21 12 16 17" />
+            </svg>
+            <span>Sym</span>
+          </button>
+
+          <button id="btn-open-export" class="primary-btn" type="button" title="Export to Blender">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span class="export-label">Export</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Workspace: 3D Viewport + Responsive Sculpt Drawer -->
+      <main class="workspace">
+        <section id="viewport-stage" class="viewport-stage" aria-label="3D Character Viewport">
+          <canvas id="viewport-canvas"></canvas>
+
+          <!-- Floating Viewport Controls: Shading (top-left) -->
+          <div class="vp-overlay vp-top-left">
+            <div class="vp-pill-group" role="group" aria-label="Shading mode">
+              <button class="vp-chip active" type="button" data-shade="anatomy" title="Painted Anatomy (eyes, teeth, gums & tongue)">Anat</button>
+              <button class="vp-chip" type="button" data-shade="clay">Clay</button>
+              <button class="vp-chip" type="button" data-shade="gray">Gray</button>
+              <button class="vp-chip" type="button" data-shade="chalk">Chalk</button>
+              <button class="vp-chip" type="button" data-shade="silhouette">Silh</button>
+            </div>
+            <button id="btn-wireframe" class="vp-chip vp-standalone" type="button" aria-pressed="false" title="Toggle quad edgeflow overlay">
+              Quads
+            </button>
+          </div>
+
+          <!-- Floating Viewport Controls: Quick Sculpt Mode Toggle (top-right) -->
+          <div class="vp-overlay vp-top-right">
+            <button id="btn-vp-sculpt" class="vp-chip vp-standalone vp-sculpt-toggle" type="button" aria-pressed="false" title="Toggle direct touch 3D sculpting">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 19l7-7 3 3-7 7-3-3z" />
+                <path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+              </svg>
+              <span>Sculpt</span>
+            </button>
+          </div>
+
+          <!-- Floating Viewport Controls: Framing (bottom-left) -->
+          <div class="vp-overlay vp-bottom-left">
+            <div class="vp-pill-group" role="group" aria-label="Camera framing">
+              <button class="vp-chip active" type="button" data-frame="full">Full</button>
+              <button class="vp-chip" type="button" data-frame="torso">Torso</button>
+              <button class="vp-chip" type="button" data-frame="head">Head</button>
+              <button class="vp-chip" type="button" data-frame="hand">Hand</button>
+            </div>
+          </div>
+
+          <!-- Floating Viewport Controls: Turnaround Angles (bottom-right) -->
+          <div class="vp-overlay vp-bottom-right">
+            <button id="btn-angle-cycle" class="vp-chip vp-standalone" type="button" title="Cycle camera turnaround angle">
+              <span id="angle-label">Front</span>
+            </button>
+          </div>
+
+          <!-- Floating Camera PiP Preview (shown during live mocap) -->
+          <div id="mocap-pip" class="mocap-pip" hidden>
+            <video id="mocap-video" class="mocap-video mirrored" autoplay playsinline muted></video>
+            <span id="mocap-rec-badge" class="mocap-rec-badge" hidden>REC</span>
+            <button id="btn-pip-flip" class="pip-flip-btn" type="button" title="Switch Front / Rear Camera">⇄</button>
+          </div>
+
+          <!-- 3-2-1 Countdown Overlay -->
+          <div id="mocap-countdown" class="mocap-countdown" hidden>3</div>
+
+          <!-- Loading Overlay -->
+          <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite">
+            <div class="loading-card">
+              <div class="loading-title">Loading Diva GNM Base Mesh</div>
+              <div class="loading-track">
+                <div id="loading-bar" class="loading-fill" style="width: 4%"></div>
+              </div>
+              <div id="loading-status" class="loading-status">Fetching GNM Body v4 model...</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tactile Mobile Bottom Sheet / Desktop Right Rail -->
+        <aside id="sculpt-drawer" class="sculpt-drawer" aria-label="Character Sculpt Controls">
+          <!-- Mobile Collapse Handle -->
+          <button id="btn-drawer-toggle" class="drawer-handle-bar" type="button" aria-label="Toggle controls panel">
+            <span class="drawer-pill"></span>
+          </button>
+
+          <!-- Quick Utility Bar -->
+          <div class="drawer-toolbar">
+            <div class="tool-group">
+              <button id="btn-undo" class="tool-btn" type="button" disabled title="Undo">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 14 4 9 9 4" />
+                  <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+                </svg>
+              </button>
+              <button id="btn-redo" class="tool-btn" type="button" disabled title="Redo">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="15 14 20 9 15 4" />
+                  <path d="M4 20v-7a4 4 0 0 1 4-4h12" />
+                </svg>
+              </button>
+              <button id="btn-unreal-toggle" class="tool-btn tool-btn-text" type="button" aria-pressed="true" title="Toggle hyper-unreal slider limits">
+                <span>Unreal</span>
+              </button>
+            </div>
+
+            <div class="tool-group">
+              <button id="btn-quick-random" class="tool-btn tool-btn-text" type="button" title="Roll bizarre hyper-unreal character">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1.2" fill="currentColor" />
+                  <circle cx="15.5" cy="15.5" r="1.2" fill="currentColor" />
+                  <circle cx="12" cy="12" r="1.2" fill="currentColor" />
+                </svg>
+                <span>Bizarre</span>
+              </button>
+              <button id="btn-open-saves" class="tool-btn tool-btn-text" type="button" title="Saved characters & JSON import">
+                <span>Saves</span>
+              </button>
+              <button id="btn-reset-all" class="tool-btn tool-btn-text" type="button" title="Reset all parameters and sculpt strokes">
+                <span>Reset</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Category Tabs -->
+          <nav class="tab-bar" role="tablist" aria-label="Parameter categories">
+            <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="start">Start</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="props">Props</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="sculpt">Sculpt</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="body">Body</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="head">Head</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="mocap">Mocap</button>
+          </nav>
+
+          <!-- Scrollable Control Panels -->
+          <div id="drawer-body" class="drawer-body"></div>
+        </aside>
+      </main>
+    </div>
+
+    <!-- Export to Blender Modal Sheet -->
+    <div id="export-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="export-modal-title">
+        <div class="modal-header">
+          <div>
+            <h2 id="export-modal-title">Export to Blender</h2>
+            <p id="export-summary" class="modal-sub">37,105 verts · 37,000 quads · A-Pose · 1.71 m</p>
+          </div>
+          <button id="btn-close-export" class="icon-close-btn" type="button" aria-label="Close export modal">✕</button>
+        </div>
+
+        <div class="modal-content">
+          <label class="field-label" for="export-filename">
+            <span>File name</span>
+            <input id="export-filename" class="text-input" type="text" value="diva_gnm_base" autocomplete="off" spellcheck="false" />
+          </label>
+
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <div>
+                <div class="toggle-title">Skin shell only (Remesh / Sculpt)</div>
+                <div class="toggle-desc">31,748 quads — leave OFF to keep canonical 37,105 GNM mocap vertex order</div>
+              </div>
+              <input id="opt-skin-only" type="checkbox" class="switch-input" />
+            </label>
+
+            <label class="toggle-row">
+              <div>
+                <div class="toggle-title">Include GNM UDIM UVs (1001–1007)</div>
+                <div class="toggle-desc">Exact non-overlapping UDIM layout for texturing</div>
+              </div>
+              <input id="opt-include-uvs" type="checkbox" class="switch-input" checked />
+            </label>
+
+            <label class="toggle-row">
+              <div>
+                <div class="toggle-title">Part groups & material slots</div>
+                <div class="toggle-desc">Separates skin, eyes, teeth & tongue for easy masking</div>
+              </div>
+              <input id="opt-include-groups" type="checkbox" class="switch-input" checked />
+            </label>
+
+            <label class="toggle-row">
+              <div>
+                <div class="toggle-title">Enforce X-Symmetry</div>
+                <div class="toggle-desc">Mirrors vertices across X=0 for Blender Sculpt symmetry</div>
+              </div>
+              <input id="opt-export-symmetry" type="checkbox" class="switch-input" checked />
+            </label>
+          </div>
+
+          <div class="blender-tip">
+            <strong>GNM Mocap + Blender:</strong> Full mesh exports in exact canonical <code>37,105</code>-vertex GNM order (default Blender OBJ import <code>Up: Y</code>, <code>Forward: -Z</code>). Save <code>.JSON</code> to keep the 352-dim identity, custom bind joints, and sculpt deltas.
+          </div>
+
+          <div class="export-actions">
+            <button id="btn-export-obj" class="primary-btn btn-lg" type="button">
+              Download Quad .OBJ
+            </button>
+            <button id="btn-share-obj" class="secondary-btn btn-lg" type="button" hidden>
+              Share .OBJ
+            </button>
+            <button id="btn-export-json" class="ghost-btn btn-lg" type="button">
+              Save GNM Mocap & Sculpt Preset (.JSON)
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Saved Characters & Import Modal Sheet -->
+    <div id="saves-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="saves-modal-title">
+        <div class="modal-header">
+          <div>
+            <h2 id="saves-modal-title">Saved Sculpt Bases</h2>
+            <p class="modal-sub">Stored locally on this device · import/export .json</p>
+          </div>
+          <button id="btn-close-saves" class="icon-close-btn" type="button" aria-label="Close saves modal">✕</button>
+        </div>
+
+        <div class="modal-content">
+          <div class="save-form">
+            <input id="save-slot-name" class="text-input" type="text" placeholder="Name this base sculpt..." maxlength="40" />
+            <button id="btn-save-slot" class="primary-btn" type="button">Save</button>
+          </div>
+
+          <div id="saves-list" class="saves-list"></div>
+
+          <div class="import-row">
+            <input id="input-import-json" type="file" accept=".json,application/json" hidden />
+            <button id="btn-import-json" class="secondary-btn btn-lg" type="button">
+              Import GNM .JSON Preset
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Export Mocap Take Modal Sheet -->
+    <div id="take-export-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="take-export-title">
+        <div class="modal-header">
+          <div>
+            <h2 id="take-export-title">Export Mocap Take</h2>
+            <p id="take-export-summary" class="modal-sub">Trimmed take · 30 fps</p>
+          </div>
+          <button id="btn-close-take-export" class="icon-close-btn" type="button" aria-label="Close take export modal">✕</button>
+        </div>
+
+        <div class="modal-content">
+          <div class="blender-tip">
+            <strong>Studio Bundle (.ZIP):</strong> Includes animated rigged <code>.glb</code> (character + skeleton + facial morph targets), <code>.bvh</code>, frame-synced <code>.wav</code> voice, <code>_gnm.json</code> (383-dim PCA), <code>_face.csv</code>, and <code>import_take_blender.py</code>.
+          </div>
+
+          <div class="export-actions">
+            <button id="btn-take-export-zip" class="primary-btn btn-lg" type="button">
+              Download Complete Studio Bundle (.ZIP)
+            </button>
+            <button id="btn-take-share-zip" class="secondary-btn btn-lg" type="button" hidden>
+              Share Studio Bundle (.ZIP)
+            </button>
+          </div>
+
+          <div class="section-head" style="margin: 2px 0 -4px;">
+            <span class="section-title">Individual Software Formats</span>
+          </div>
+
+          <div class="format-grid">
+            <button id="btn-take-export-glb" class="format-btn" type="button">
+              <span class="format-ext">.GLB</span>
+              <span class="format-desc">Blender · Unreal · Unity · Godot</span>
+            </button>
+            <button id="btn-take-export-bvh" class="format-btn" type="button">
+              <span class="format-ext">.BVH</span>
+              <span class="format-desc">Maya · MotionBuilder · Blender</span>
+            </button>
+            <button id="btn-take-export-wav" class="format-btn" type="button">
+              <span class="format-ext">.WAV</span>
+              <span class="format-desc">Synced 16-bit PCM Voice</span>
+            </button>
+            <button id="btn-take-export-json" class="format-btn" type="button">
+              <span class="format-ext">GNM .JSON</span>
+              <span class="format-desc">64-Joint + 383 PCA Python</span>
+            </button>
+            <button id="btn-take-export-csv" class="format-btn format-btn-wide" type="button">
+              <span class="format-ext">Face .CSV</span>
+              <span class="format-desc">68 OpenXR Facial Blendshape Table</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast feedback -->
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  </body>
+</html>
