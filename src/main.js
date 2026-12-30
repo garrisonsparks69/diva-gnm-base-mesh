@@ -229,10 +229,20 @@ function syncSculptModeUI() {
 }
 
 function setSculptEnabled(enabled, announce = false) {
+  let closedPreview = false;
   if (enabled) {
-    if (mocapStudio && mocapStudio.isControllingPose()) {
-      mocapStudio.stopCamera();
-      mocapStudio.stopPlayback();
+    if (mocapStudio) {
+      if (mocapStudio.isControllingPose()) {
+        mocapStudio.stopCamera();
+        mocapStudio.stopPlayback();
+      }
+      mocapStudio.clearManualTongue();
+    }
+    if (hasHeadPreview()) {
+      clearHeadPreview();
+      closedPreview = true;
+      if (activeTab === 'head') renderActiveTab();
+      evaluateAndRender(false);
     }
     if (state.pose === 'mocap') {
       state.pose = 'apose';
@@ -242,7 +252,9 @@ function setSculptEnabled(enabled, announce = false) {
   }
   sculptTool.enabled = Boolean(enabled);
   syncSculptModeUI();
-  if (announce) {
+  if (closedPreview) {
+    showToast('Closed Mouth Preview for clean bind-pose sculpting');
+  } else if (announce) {
     showToast(
       sculptTool.enabled
         ? 'Sculpt ON — drag mesh to sculpt, background or 2 fingers to orbit'
@@ -1099,10 +1111,13 @@ function updateExportSummary() {
 }
 
 function openExportModal() {
-  // Pause live mocap camera, take playback, Rig preview, or Mouth Preview so OBJ exports clean bind pose
-  if (mocapStudio && mocapStudio.isControllingPose()) {
-    mocapStudio.stopCamera();
-    mocapStudio.stopPlayback();
+  // Pause live mocap camera, take playback, Rig preview, or Mouth/Tongue Preview so OBJ exports clean bind pose
+  if (mocapStudio) {
+    if (mocapStudio.isControllingPose()) {
+      mocapStudio.stopCamera();
+      mocapStudio.stopPlayback();
+    }
+    mocapStudio.clearManualTongue();
   }
   if (hasHeadPreview()) {
     clearHeadPreview();
@@ -1385,6 +1400,7 @@ function wireUIEvents() {
   document.getElementById('btn-reset-all').addEventListener('click', () => {
     pushUndo(captureSnapshot());
     clearHeadPreview();
+    if (mocapStudio) mocapStudio.clearManualTongue();
     state = createEmptyState();
     if (solver) solver.clearSculptDeltas();
     activeArchetype = 'neutral';

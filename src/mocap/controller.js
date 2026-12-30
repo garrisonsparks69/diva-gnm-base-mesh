@@ -264,7 +264,7 @@ export class MocapStudioController {
         this.evaluateFrame(res.rotations, res.expressions, res.translation, res.pupilDilation);
 
         if (this.isRecording) {
-          this.recorder.pushFrame(res.rotations, res.translation, res.expressions);
+          this.recorder.pushFrame(res.rotations, res.translation, res.expressions, res.pupilDilation);
           this._updateLiveRecordingUI();
         }
       }
@@ -313,9 +313,16 @@ export class MocapStudioController {
     }
   }
 
+  clearManualTongue() {
+    this.manualTongue.out = 0;
+    this.manualTongue.lockedOut = 0;
+    this.manualTongue.x = 0;
+    this.manualTongue.y = 0;
+  }
+
   _renderTakeFrame(take, tSec) {
-    sampleTakeAtTime(take, tSec, this._tmpRot, this._tmpTrans, this._tmpExpr);
-    this.evaluateFrame(this._tmpRot, this._tmpExpr, this._tmpTrans);
+    const pupilDil = sampleTakeAtTime(take, tSec, this._tmpRot, this._tmpTrans, this._tmpExpr);
+    this.evaluateFrame(this._tmpRot, this._tmpExpr, this._tmpTrans, pupilDil);
   }
 
   async startCamera() {
@@ -375,6 +382,8 @@ export class MocapStudioController {
   _teardownCameraHardware() {
     this._cancelCountdown();
     this.cameraActive = false;
+    this.lastArkitScores = null;
+    this.clearManualTongue();
     this.tracker.stopCamera();
     this.voice.detach();
     if (this.elPipWrap) this.elPipWrap.hidden = true;

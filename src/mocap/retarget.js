@@ -213,6 +213,7 @@ export class GNMMocapRetargeter {
 
     this.rawRot = new Float32Array(solver.numControlJoints * 3);
     this.rawTrans = new Float32Array(3);
+    this.baseFaceExpr = new Float32Array(68);
     this.rawExpr = new Float32Array(68);
     this.rawBlink = new Float32Array(2);
     this.rawPupil = new Float32Array(1);
@@ -252,11 +253,21 @@ export class GNMMocapRetargeter {
     Object.assign(this.faceConfig, partial);
   }
 
+  /**
+   * Capture resting neutral face bias ("Zero My Face").
+   * Caps per-channel baseline (and tighter cap on eye blinks / jawOpen) so
+   * blinking or speaking on the exact calibration frame never breaks blinks or jaw.
+   */
   calibrateNeutral(arkitScores) {
     if (!arkitScores) return false;
     const base = Object.create(null);
     for (const k of Object.keys(arkitScores)) {
-      base[k] = arkitScores[k] || 0;
+      const raw = Math.max(0, arkitScores[k] || 0);
+      const cap =
+        k === 'eyeBlinkLeft' || k === 'eyeBlinkRight' || k === 'jawOpen'
+          ? 0.22
+          : 0.35;
+      base[k] = Math.min(cap, raw);
     }
     this.neutralBaseline = base;
     return true;
@@ -314,6 +325,7 @@ export class GNMMocapRetargeter {
     this.pupilFilter.reset();
     this.rawRot.fill(0);
     this.rawTrans.fill(0);
+    this.baseFaceExpr.fill(0);
     this.rawExpr.fill(0);
     this.rawBlink.fill(0);
     this.rawPupil.fill(0);
@@ -580,46 +592,48 @@ export class GNMMocapRetargeter {
         }
       }
 
-      pack.mapArkitToOpenXR(calibrated, this.rawExpr, mirrorCamera, 3.0);
+      pack.mapArkitToOpenXR(calibrated, this.baseFaceExpr, mirrorCamera, 3.0);
 
-      // 2b. Eyelid-follows-gaze coupling (vertical eye look adjusts upper/lower lids)
-      const map = pack.nameToIndex;
-      if (fc.eyelidFollowGaze) {
-        const addC = (name, delta) => {
-          const i = map[name];
-          if (i !== undefined && delta > 0) this.rawExpr[i] += delta;
-        };
-        const ldL = this.rawExpr[map['eyes_look_down_l']] || 0;
-        const ldR = this.rawExpr[map['eyes_look_down_r']] || 0;
-        const luL = this.rawExpr[map['eyes_look_up_l']] || 0;
-        const luR = this.rawExpr[map['eyes_look_up_r']] || 0;
-        addC('eyes_closed_l', ldL * 0.28);
-        addC('eyes_closed_r', ldR * 0.28);
-        addC('upper_lid_raiser_l', luL * 0.35);
-        addC('upper_lid_raiser_r', luR * 0.35);
-      }
-
-      // 2c. Wink & L/R Asymmetry Enhancer (sharpens winks, smirks, single-brow raises)
+      // 2b. Wink & L/R Asymmetry Enhancer BEFORE eyelid-gaze coupling so vertical
+      // gaze noise never triggers a false half-wink
       if (fc.winkBoost > 0.01) {
         const wb = fc.winkBoost;
         for (let p = 0; p < this._asymPairs.length; p++) {
           const [li, ri] = this._asymPairs[p];
-          const a = this.rawExpr[li];
-          const b = this.rawExpr[ri];
+          const a = this.baseFaceExpr[li];
+          const b = this.baseFaceExpr[ri];
           const diff = Math.abs(a - b);
-          if (diff > 0.06) {
-            const isBlink = li === this._blinkIdxL;
+          const isBlink = li === this._blinkIdxL;
+          const thresh = isBlink ? 0.12 : 0.06;
+          if (diff > thresh) {
             const boost = diff * wb * 0.70;
             const sub = diff * wb * (isBlink ? 0.72 : 0.45);
             if (a > b) {
-              this.rawExpr[li] = a + boost;
-              this.rawExpr[ri] = Math.max(0, b - sub);
+              this.baseFaceExpr[li] = a + boost;
+              this.baseFaceExpr[ri] = Math.max(0, b - sub);
             } else {
-              this.rawExpr[ri] = b + boost;
-              this.rawExpr[li] = Math.max(0, a - sub);
+              this.baseFaceExpr[ri] = b + boost;
+              this.baseFaceExpr[li] = Math.max(0, a - sub);
             }
           }
         }
+      }
+
+      // 2c. Eyelid-follows-gaze coupling (vertical eye look adjusts upper/lower lids)
+      const map = pack.nameToIndex;
+      if (fc.eyelidFollowGaze) {
+        const addC = (name, delta) => {
+          const i = map[name];
+          if (i !== undefined && delta > 0) this.baseFaceExpr[i] += delta;
+        };
+        const ldL = this.baseFaceExpr[map['eyes_look_down_l']] || 0;
+        const ldR = this.baseFaceExpr[map['eyes_look_down_r']] || 0;
+        const luL = this.baseFaceExpr[map['eyes_look_up_l']] || 0;
+        const luR = this.baseFaceExpr[map['eyes_look_up_r']] || 0;
+        addC('eyes_closed_l', ldL * 0.28);
+        addC('eyes_closed_r', ldR * 0.28);
+        addC('upper_lid_raiser_l', luL * 0.35);
+        addC('upper_lid_raiser_r', luR * 0.35);
       }
 
       // 2d. Punchy mid-range curve + global & per-region gains
@@ -627,15 +641,15 @@ export class GNMMocapRetargeter {
       const regTable = this._exprRegion;
       const globalGain = fc.gain;
       const useCurve = fc.punchyCurve;
-      for (let i = 0; i < this.rawExpr.length; i++) {
-        let v = this.rawExpr[i];
+      for (let i = 0; i < this.baseFaceExpr.length; i++) {
+        let v = this.baseFaceExpr[i];
         if (v <= 1e-4) continue;
         if (useCurve && v < 1.0) {
           v = Math.pow(v, 0.78);
         }
         const rGain = regTable ? regionGains[regTable[i]] : 1.0;
         const maxLim = i === this._blinkIdxL || i === this._blinkIdxR ? 1.35 : 3.0;
-        this.rawExpr[i] = Math.min(maxLim, v * rGain * globalGain);
+        this.baseFaceExpr[i] = Math.min(maxLim, v * rGain * globalGain);
       }
 
       // 2e. Drive GNM left_eye / right_eye joints cleanly (respecting mirrorCamera!)
@@ -666,9 +680,13 @@ export class GNMMocapRetargeter {
         this.rawPupil[0] = 0;
       }
     } else if (timeSec - this._lastFaceSec > 0.5) {
-      for (let i = 0; i < this.rawExpr.length; i++) this.rawExpr[i] *= 0.88;
+      for (let i = 0; i < this.baseFaceExpr.length; i++) this.baseFaceExpr[i] *= 0.88;
       this.rawPupil[0] *= 0.88;
     }
+
+    // Start per-frame expression vector from base ARKit face so transient overlays
+    // (speech formants, camera tongue, manual touch pad) never stick during face occlusion
+    this.rawExpr.set(this.baseFaceExpr);
 
     // 2g. Speech-Formant 3-Band Audio Lip-Sync (or RMS fallback)
     if (voiceLipSyncBoost && pack) {

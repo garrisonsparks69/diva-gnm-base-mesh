@@ -125,9 +125,12 @@ export class VoiceRecorder {
     // Lightweight 512-FFT AnalyserNode for 3-band speech-formant lip-sync
     this.analyser = this.ctx.createAnalyser();
     this.analyser.fftSize = 512;
-    this.analyser.smoothingTimeConstant = 0.55;
+    this.analyser.minDecibels = -75;
+    this.analyser.maxDecibels = -18;
+    this.analyser.smoothingTimeConstant = 0.5;
     this.fftBins = new Uint8Array(this.analyser.frequencyBinCount);
     this.source.connect(this.analyser);
+    this._lastFormantMs = performance.now();
 
     // 2048-sample buffer works reliably across iOS Safari & Android Chrome
     this.processor = this.ctx.createScriptProcessor(2048, 1, 1);
@@ -157,42 +160,56 @@ export class VoiceRecorder {
   }
 
   /**
-   * Extract normalized 3-band speech formant energies for expressive lip-sync:
+   * Extract normalized 3-band speech formant energies gated by RMS speech floor
+   * so background room noise / mic AGC never triggers idle mouth chatter.
    *  - lowVowel (200-750 Hz): open vowels ("ah/oh/oo") -> jaw_drop + lip_funneler
    *  - midVowel (900-2400 Hz): bright vowels ("ee/eh") -> lip_stretcher + smile
    *  - sibilant (3000-7500 Hz): fricatives ("s/sh/f/th") -> lip raise/depress + tongue_up
    */
   getSpeechFormants() {
+    const nowMs = performance.now();
+    const dt = Math.max(0.004, Math.min(0.1, (nowMs - (this._lastFormantMs || nowMs)) * 0.001));
+    this._lastFormantMs = nowMs;
+    // Frame-rate-independent ~18 Hz smoothing coefficient (identical on 30Hz & 120Hz phones)
+    const alpha = 1.0 - Math.exp(-dt * 18.0);
+
     if (!this.hasMic || !this.analyser || !this.fftBins) {
       this._formants.level = this.level;
-      this._formants.lowVowel *= 0.8;
-      this._formants.midVowel *= 0.8;
-      this._formants.sibilant *= 0.8;
+      this._formants.lowVowel *= 1 - alpha;
+      this._formants.midVowel *= 1 - alpha;
+      this._formants.sibilant *= 1 - alpha;
       return this._formants;
     }
-    this.analyser.getByteFrequencyData(this.fftBins);
-    const binHz = (this.sampleRate || 48000) / (this.analyser.fftSize || 512);
-    const bins = this.fftBins;
-    const maxBin = bins.length - 1;
 
-    const band = (loHz, hiHz, floor, span) => {
-      const i0 = Math.max(1, Math.floor(loHz / binHz));
-      const i1 = Math.min(maxBin, Math.ceil(hiHz / binHz));
-      if (i1 < i0) return 0;
-      let sum = 0;
-      for (let i = i0; i <= i1; i++) sum += bins[i];
-      const norm = sum / ((i1 - i0 + 1) * 255);
-      return Math.max(0, Math.min(1, (norm - floor) / span));
-    };
+    // RMS noise gate: suppress room-tone chatter when user is silent
+    const voiceGate = Math.max(0, Math.min(1, (this.level - 0.05) / 0.10));
+    let low = 0, mid = 0, sib = 0;
 
-    const low = band(200, 750, 0.16, 0.52);
-    const mid = band(900, 2400, 0.13, 0.46);
-    const sib = band(3000, 7500, 0.10, 0.42);
+    if (voiceGate > 0.005) {
+      this.analyser.getByteFrequencyData(this.fftBins);
+      const binHz = (this.sampleRate || 48000) / (this.analyser.fftSize || 512);
+      const bins = this.fftBins;
+      const maxBin = bins.length - 1;
+
+      const band = (loHz, hiHz, floor, span) => {
+        const i0 = Math.max(1, Math.floor(loHz / binHz));
+        const i1 = Math.min(maxBin, Math.ceil(hiHz / binHz));
+        if (i1 < i0) return 0;
+        let sum = 0;
+        for (let i = i0; i <= i1; i++) sum += bins[i];
+        const norm = sum / ((i1 - i0 + 1) * 255);
+        return Math.max(0, Math.min(1, (norm - floor) / span)) * voiceGate;
+      };
+
+      low = band(200, 750, 0.22, 0.55);
+      mid = band(900, 2400, 0.18, 0.50);
+      sib = band(3000, 7500, 0.14, 0.46);
+    }
 
     this._formants.level = this.level;
-    this._formants.lowVowel = this._formants.lowVowel * 0.45 + low * 0.55;
-    this._formants.midVowel = this._formants.midVowel * 0.45 + mid * 0.55;
-    this._formants.sibilant = this._formants.sibilant * 0.45 + sib * 0.55;
+    this._formants.lowVowel += (low - this._formants.lowVowel) * alpha;
+    this._formants.midVowel += (mid - this._formants.midVowel) * alpha;
+    this._formants.sibilant += (sib - this._formants.sibilant) * alpha;
     return this._formants;
   }
 

@@ -132,5 +132,16 @@ export function createSculptMatcaps() {
       specStr: 0.11,
       rimStr: 0.25,
     }),
+    // Pure dark-base glass catchlight for additive cornea reflection over Painted Anatomy pupils
+    cornea: buildMatcapTexture({
+      base: [0.0, 0.0, 0.0],
+      shadow: [0.0, 0.0, 0.0],
+      keyColor: [0.0, 0.0, 0.0],
+      fillColor: [0.0, 0.0, 0.0],
+      rimColor: [0.22, 0.28, 0.36],
+      specPow: 110,
+      specStr: 1.35,
+      rimStr: 0.22,
+    }),
   };
 }

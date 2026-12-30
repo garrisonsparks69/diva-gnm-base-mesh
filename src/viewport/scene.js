@@ -146,16 +146,16 @@ export class SculptViewport {
     this.mesh.frustumCulled = false;
     this.scene.add(this.mesh);
 
-    // Subtle glossy cornea overlay (visible only in Painted Anatomy mode so irises/pupils shine through)
+    // Crisp glass-catchlight cornea overlay (black-base specular matcap keeps pupils jet-black)
     this.corneaGeo = new THREE.BufferGeometry();
     this.corneaGeo.setAttribute('position', this.posAttr);
     this.corneaGeo.setAttribute('normal', this.normAttr);
     this.corneaGeo.setIndex(new THREE.BufferAttribute(solver.corneaTriangles, 1));
     this.corneaMat = new THREE.MeshMatcapMaterial({
-      matcap: this.matcaps.chalk,
-      color: 0xdff2ff,
+      matcap: this.matcaps.cornea,
+      color: 0xffffff,
       transparent: true,
-      opacity: 0.16,
+      opacity: 0.72,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       side: THREE.FrontSide,
@@ -665,6 +665,13 @@ export class SculptViewport {
     window.removeEventListener('pointerup', this._onPointerUp);
     window.removeEventListener('pointercancel', this._onPointerUp);
     this.canvas.removeEventListener('pointerleave', this._onPointerLeave);
+    this.geometry.dispose();
+    this.corneaGeo.dispose();
+    this.corneaMat.dispose();
+    this.wireGeo.dispose();
+    this.wireMat.dispose();
+    for (const m of Object.values(this.materials)) m.dispose();
+    for (const t of Object.values(this.matcaps)) t.dispose();
     this.controls.dispose();
     this.renderer.dispose();
   }

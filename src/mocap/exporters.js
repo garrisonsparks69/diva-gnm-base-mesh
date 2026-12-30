@@ -138,15 +138,18 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     }
   }
 
-  // Build seam-split glTF vertex buffers so TEXCOORD_0 has exact GNM UDIM UVs with zero seam stretch
+  // Build seam-split glTF vertex buffers so TEXCOORD_0 has exact GNM UDIM UVs with zero seam stretch,
+  // splitting non-cornea opaque anatomy triangles from transparent cornea overlay triangles
   const pairToGltf = new Map();
   const gltfOrigVert = [];
   const gltfUvIdx = [];
   const origToGltf = Array.from({ length: origV }, () => []);
   const quads = solver.quads;
+  const quadTiles = solver.quadTiles;
   const quadUvIdx = solver.quadUvIndices;
   const numQuads = solver.numQuads;
-  const triangles = new Uint32Array(numQuads * 6);
+  const bodyTriList = [];
+  const corneaTriList = [];
 
   const getGltfVert = (vi, ui) => {
     const key = (vi << 16) | ui;
@@ -167,22 +170,35 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     const g1 = getGltfVert(quads[q4 + 1], quadUvIdx[q4 + 1]);
     const g2 = getGltfVert(quads[q4 + 2], quadUvIdx[q4 + 2]);
     const g3 = getGltfVert(quads[q4 + 3], quadUvIdx[q4 + 3]);
-    const t6 = q * 6;
-    triangles[t6]     = g0;
-    triangles[t6 + 1] = g1;
-    triangles[t6 + 2] = g2;
-    triangles[t6 + 3] = g0;
-    triangles[t6 + 4] = g2;
-    triangles[t6 + 5] = g3;
+    const tile = quadTiles[q];
+    const dst = tile === 2 || tile === 4 ? corneaTriList : bodyTriList;
+    dst.push(g0, g1, g2, g0, g2, g3);
   }
+  const bodyTriangles = new Uint32Array(bodyTriList);
+  const corneaTriangles = new Uint32Array(corneaTriList);
 
   const V = gltfOrigVert.length;
   const bindPositions = new Float32Array(V * 3);
   const bindNormals = new Float32Array(V * 3);
   const texcoords0 = new Float32Array(V * 2);
+  const colors0 = new Float32Array(V * 3);
   const joints0 = new Uint8Array(V * 4);
   const weights0 = new Float32Array(V * 4);
   const uvCoords = solver.uvCoords;
+  const vertPart = solver.vertPart;
+
+  // Linear RGB Painted Anatomy vertex colors (glTF COLOR_0 is linear space)
+  const srgbToLin = (c) => Math.pow(c, 2.2);
+  const PART_LIN = [
+    [0.87, 0.67, 0.58], // 0 skin
+    [0.97, 0.96, 0.95], // 1 sclera
+    [0.30, 0.48, 0.42], // 2 iris
+    [0.03, 0.03, 0.04], // 3 pupil
+    [0.92, 0.96, 1.00], // 4 cornea
+    [0.96, 0.94, 0.88], // 5 teeth
+    [0.76, 0.38, 0.42], // 6 gums
+    [0.88, 0.33, 0.39], // 7 tongue
+  ].map((rgb) => rgb.map(srgbToLin));
 
   for (let g = 0; g < V; g++) {
     const v = gltfOrigVert[g];
@@ -194,6 +210,10 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     bindNormals[g3]       = origNormals[v3];
     bindNormals[g3 + 1]   = origNormals[v3 + 1];
     bindNormals[g3 + 2]   = origNormals[v3 + 2];
+    const rgb = PART_LIN[vertPart[v]] || PART_LIN[0];
+    colors0[g3]           = rgb[0];
+    colors0[g3 + 1]       = rgb[1];
+    colors0[g3 + 2]       = rgb[2];
     // glTF 2.0 UV origin is top-left (V flipped vs OBJ/Mari bottom-left)
     texcoords0[g * 2]     = uvCoords[u * 2];
     texcoords0[g * 2 + 1] = 1.0 - uvCoords[u * 2 + 1];
@@ -214,7 +234,7 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     invBindMats[o + 14] = -bindJoints[j * 3 + 2];
   }
 
-  // Select active facial expression morph targets used in this take
+  // Select active facial expression morph targets used in this take (+ optional pupils_000)
   const activeExprIndices = [];
   if (exprPack) {
     const E = exprPack.numExpressions;
@@ -227,6 +247,16 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
       if (maxW > 0.015) activeExprIndices.push(k);
     }
   }
+  let includePupilMorph = false;
+  if (exprPack && exprPack.pupilShape && take.pupils) {
+    for (let f = 0; f < N; f++) {
+      if (Math.abs(take.pupils[f]) > 0.015) {
+        includePupilMorph = true;
+        break;
+      }
+    }
+  }
+
   const headScaleFactor = regions && regions.reg_head_scale
     ? Math.pow(2.0, regions.reg_head_scale * 0.65)
     : 1.0;
@@ -279,27 +309,32 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     return idx;
   };
 
-  // Mesh geometry buffers
+  // Mesh geometry buffers (shared by Painted Anatomy mesh + transparent cornea mesh)
   const bvPos = addBufferView(bindPositions, 34962);
   const accPos = addAccessor(bvPos, 5126, V, 'VEC3', computeMinMaxVec3(bindPositions));
   const bvNorm = addBufferView(bindNormals, 34962);
   const accNorm = addAccessor(bvNorm, 5126, V, 'VEC3');
   const bvUv = addBufferView(texcoords0, 34962);
   const accUv = addAccessor(bvUv, 5126, V, 'VEC2');
+  const bvCol = addBufferView(colors0, 34962);
+  const accCol = addAccessor(bvCol, 5126, V, 'VEC3');
   const bvJ0 = addBufferView(joints0, 34962);
   const accJ0 = addAccessor(bvJ0, 5121, V, 'VEC4');
   const bvW0 = addBufferView(weights0, 34962);
   const accW0 = addAccessor(bvW0, 5126, V, 'VEC4');
-  const bvIdx = addBufferView(triangles, 34963);
-  const accIdx = addAccessor(bvIdx, 5125, triangles.length, 'SCALAR');
+  const bvBodyIdx = addBufferView(bodyTriangles, 34963);
+  const accBodyIdx = addAccessor(bvBodyIdx, 5125, bodyTriangles.length, 'SCALAR');
+  const bvCorneaIdx = addBufferView(corneaTriangles, 34963);
+  const accCorneaIdx = addAccessor(bvCorneaIdx, 5125, corneaTriangles.length, 'SCALAR');
   const bvIBM = addBufferView(invBindMats);
   const accIBM = addAccessor(bvIBM, 5126, J, 'MAT4');
 
   // Core glTF 2.0 SPARSE Morph Targets (12x smaller & lower mobile RAM vs dense!)
   const targets = [];
   const targetNames = [];
-  for (const k of activeExprIndices) {
-    const sh = exprPack.shapes[k];
+  const targetSources = []; // { type: 'expr', idx } | { type: 'pupil' }
+
+  const pushSparseMorph = (sh, sourceDesc) => {
     const sc = sh.scale * headScaleFactor;
     const pairs = [];
     for (let i = 0; i < sh.count; i++) {
@@ -313,7 +348,7 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
         pairs.push([mapped[m], dx, dy, dz]);
       }
     }
-    if (pairs.length === 0) continue;
+    if (pairs.length === 0) return;
     // glTF 2.0 spec requires sparse indices to be strictly increasing
     pairs.sort((a, b) => a[0] - b[0]);
     const spCount = pairs.length;
@@ -343,9 +378,17 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     });
     targets.push({ POSITION: accIdxSparse });
     targetNames.push(sh.name);
+    targetSources.push(sourceDesc);
+  };
+
+  for (const k of activeExprIndices) {
+    pushSparseMorph(exprPack.shapes[k], { type: 'expr', idx: k });
+  }
+  if (includePupilMorph) {
+    pushSparseMorph(exprPack.pupilShape, { type: 'pupil' });
   }
 
-  // Scene hierarchy: node 0 = root container, nodes 1..64 = 64 joints, node 65 = skinned mesh
+  // Scene hierarchy: node 0 = root, nodes 1..64 = joints, node 65 = Painted Anatomy mesh, node 66 = glossy cornea mesh
   const nodes = [];
   const jointNodeIndices = [];
   const childrenMap = Array.from({ length: J }, () => []);
@@ -354,9 +397,11 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     if (p >= 0 && p < J) childrenMap[p].push(j + 1);
   }
 
+  const meshNodeIdx = J + 1;
+  const corneaNodeIdx = J + 2;
   nodes.push({
     name: safeSlug(take.name),
-    children: [1, J + 1],
+    children: [1, meshNodeIdx, corneaNodeIdx],
   });
 
   for (let j = 0; j < J; j++) {
@@ -375,10 +420,14 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     nodes.push(node);
   }
 
-  const meshNodeIdx = J + 1;
   nodes.push({
     name: 'diva_gnm_mesh',
     mesh: 0,
+    skin: 0,
+  });
+  nodes.push({
+    name: 'diva_gnm_cornea',
+    mesh: 1,
     skin: 0,
   });
 
@@ -442,14 +491,18 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     channels.push({ sampler: samplers.length - 1, target: { node: j + 1, path: 'rotation' } });
   }
 
-  // Morph target weights track
+  // Morph target weights track (OpenXR facial expressions + optional pupils_000)
   if (targets.length > 0) {
     const M = targets.length;
     const E = exprPack.numExpressions;
     const wTrack = new Float32Array(N * M);
     for (let f = 0; f < N; f++) {
       for (let m = 0; m < M; m++) {
-        wTrack[f * M + m] = take.expressions[f * E + activeExprIndices[m]];
+        const src = targetSources[m];
+        wTrack[f * M + m] =
+          src.type === 'pupil'
+            ? (take.pupils ? take.pupils[f] || 0 : 0)
+            : take.expressions[f * E + src.idx];
       }
     }
     const bvMW = addBufferView(wTrack);
@@ -472,10 +525,11 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
           POSITION: accPos,
           NORMAL: accNorm,
           TEXCOORD_0: accUv,
+          COLOR_0: accCol,
           JOINTS_0: accJ0,
           WEIGHTS_0: accW0,
         },
-        indices: accIdx,
+        indices: accBodyIdx,
         material: 0,
         ...(targets.length > 0 ? { targets } : {}),
       },
@@ -488,6 +542,23 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
       : {}),
   };
 
+  const corneaMeshDef = {
+    name: 'diva_gnm_cornea',
+    primitives: [
+      {
+        attributes: {
+          POSITION: accPos,
+          NORMAL: accNorm,
+          TEXCOORD_0: accUv,
+          JOINTS_0: accJ0,
+          WEIGHTS_0: accW0,
+        },
+        indices: accCorneaIdx,
+        material: 1,
+      },
+    ],
+  };
+
   const gltf = {
     asset: {
       version: '2.0',
@@ -498,15 +569,24 @@ export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
     nodes,
     materials: [
       {
-        name: 'gnm_sculpt_clay',
+        name: 'gnm_painted_anatomy',
         pbrMetallicRoughness: {
-          baseColorFactor: [0.76, 0.52, 0.44, 1.0],
+          baseColorFactor: [1.0, 1.0, 1.0, 1.0],
           metallicFactor: 0.0,
           roughnessFactor: 0.62,
         },
       },
+      {
+        name: 'gnm_eye_cornea',
+        alphaMode: 'BLEND',
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.90, 0.96, 1.0, 0.14],
+          metallicFactor: 0.0,
+          roughnessFactor: 0.05,
+        },
+      },
     ],
-    meshes: [meshDef],
+    meshes: [meshDef, corneaMeshDef],
     skins: [
       {
         name: 'gnm_body_rig',
@@ -698,6 +778,7 @@ export function buildTakeGNMJson(solver, exprPack, state, rawTake) {
       ],
       rotations_bone_aligned_64x3: rots,
       openxr_68: oxrArr,
+      pupil_dilation: Number((take.pupils ? take.pupils[f] || 0 : 0).toFixed(4)),
       ...(pca383 ? { gnm_expression_pca_383: pca383 } : {}),
     };
   }
@@ -747,7 +828,7 @@ export function buildTakeGNMJson(solver, exprPack, state, rawTake) {
 }
 
 // ============================================================================
-// 4. OpenXR Facial Blendshapes .CSV (Unreal / Blender / Maya table)
+// 4. OpenXR Facial Blendshapes + Pupil Dilation .CSV (Unreal / Blender / Maya)
 // ============================================================================
 export function buildTakeFacialCSV(exprPack, rawTake) {
   const take = getTrimmedTakeData(rawTake);
@@ -758,16 +839,17 @@ export function buildTakeFacialCSV(exprPack, rawTake) {
   const E = names.length;
   const fps = take.fps || 30;
 
-  const lines = [`Frame,TimeSec,Timecode,${names.join(',')}`];
+  const lines = [`Frame,TimeSec,Timecode,${names.join(',')},pupil_dilation`];
   for (let f = 0; f < N; f++) {
     const t = take.timestamps[f];
     const mins = Math.floor(t / 60);
     const secs = Math.floor(t % 60);
     const frm = Math.floor((t - Math.floor(t)) * fps);
     const tc = `00:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}:${String(frm).padStart(2, '0')}`;
-    const vals = new Array(E);
+    const vals = new Array(E + 1);
     const off = f * E;
     for (let k = 0; k < E; k++) vals[k] = take.expressions[off + k].toFixed(4);
+    vals[E] = (take.pupils ? take.pupils[f] || 0 : 0).toFixed(4);
     lines.push(`${f},${t.toFixed(4)},${tc},${vals.join(',')}`);
   }
 

@@ -34,16 +34,16 @@ export function analyzeMouthPixels(rgba, width, height, mirrorCamera = true) {
     const ny = ((y + 0.5) / height) * 2 - 1;
     for (let x = 0; x < width; x++) {
       const nx = ((x + 0.5) / width) * 2 - 1;
-      // Elliptical interior excludes lip edges
-      if (nx * nx + ny * ny > 0.78) continue;
+      // Tight elliptical interior excludes outer lip borders & corners
+      if (nx * nx + ny * ny > 0.68) continue;
       innerCount++;
       const off = (y * width + x) * 4;
       const r = rgba[off];
       const g = rgba[off + 1];
       const b = rgba[off + 2];
-      // Warm pink/red flesh over dark mouth interior, rejecting bright ivory teeth
+      // Warm pink/red flesh over dark mouth interior, rejecting ivory teeth & dim warm shadow
       const maxGB = g > b ? g : b;
-      if (r > 95 && r > g * 1.18 && r > b * 1.14 && r - maxGB > 18) {
+      if (r > 110 && r > g * 1.24 && r > b * 1.18 && r - maxGB > 26) {
         const s = Math.min(1, ((r - maxGB) / 65) * (r / 150));
         scoreSum += s;
         weightX += nx * s;
@@ -53,7 +53,7 @@ export function analyzeMouthPixels(rgba, width, height, mirrorCamera = true) {
   }
 
   const coverage = innerCount > 0 ? scoreSum / innerCount : 0;
-  const out = Math.max(0, Math.min(1.2, (coverage - 0.12) * 3.0));
+  const out = Math.max(0, Math.min(1.2, (coverage - 0.15) * 3.1));
   if (out < 0.02 || scoreSum < 1e-4) {
     return { out: 0, left: 0, right: 0, up: 0, down: 0, coverage };
   }
@@ -238,9 +238,13 @@ export class MediaPipeMocapTracker {
     }
     if (!this._mouthCtx) return null;
 
-    this._mouthCtx.drawImage(video, x0, y0, bw, bh, 0, 0, MOUTH_ROI_W, MOUTH_ROI_H);
-    const img = this._mouthCtx.getImageData(0, 0, MOUTH_ROI_W, MOUTH_ROI_H);
-    return analyzeMouthPixels(img.data, MOUTH_ROI_W, MOUTH_ROI_H, mirrorCamera);
+    try {
+      this._mouthCtx.drawImage(video, x0, y0, bw, bh, 0, 0, MOUTH_ROI_W, MOUTH_ROI_H);
+      const img = this._mouthCtx.getImageData(0, 0, MOUTH_ROI_W, MOUTH_ROI_H);
+      return analyzeMouthPixels(img.data, MOUTH_ROI_W, MOUTH_ROI_H, mirrorCamera);
+    } catch {
+      return null;
+    }
   }
 
   /**

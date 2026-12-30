@@ -652,34 +652,6 @@ export class GNMBodySolver {
       scaleBoneRadial(rw.rShin, 'right_knee', 'right_foot', regions.reg_shin_girth);
     }
 
-    // 3b. Tongue Proportions (applied before head scale so tongue stays locked inside giant/tiny heads)
-    if (
-      this.tongueIndices.length > 0 &&
-      (regions.reg_tongue_len || regions.reg_tongue_width || regions.reg_tongue_thick)
-    ) {
-      const tIdx = this.tongueIndices;
-      const tCount = tIdx.length;
-      let minZ = Infinity;
-      let sumX = 0, sumY = 0;
-      for (let i = 0; i < tCount; i++) {
-        const v3 = tIdx[i] * 3;
-        sumX += vb[v3];
-        sumY += vb[v3 + 1];
-        if (vb[v3 + 2] < minZ) minZ = vb[v3 + 2];
-      }
-      const avgX = sumX / tCount;
-      const avgY = sumY / tCount;
-      const sLen = regions.reg_tongue_len ? Math.pow(2.0, regions.reg_tongue_len * 0.72) : 1.0;
-      const sWid = regions.reg_tongue_width ? Math.pow(2.0, regions.reg_tongue_width * 0.58) : 1.0;
-      const sThk = regions.reg_tongue_thick ? Math.pow(2.0, regions.reg_tongue_thick * 0.58) : 1.0;
-      for (let i = 0; i < tCount; i++) {
-        const v3 = tIdx[i] * 3;
-        if (sWid !== 1.0) vb[v3] = avgX + (vb[v3] - avgX) * sWid;
-        if (sThk !== 1.0) vb[v3 + 1] = avgY + (vb[v3 + 1] - avgY) * sThk;
-        if (sLen !== 1.0) vb[v3 + 2] = minZ + (vb[v3 + 2] - minZ) * sLen;
-      }
-    }
-
     // 4. Uniform joint-aligned part scales (Head, Hands, Feet)
     if (regions.reg_head_scale) {
       scaleAroundJoint(rw.head, rw.jointSets.head, 'head', regions.reg_head_scale);
@@ -702,6 +674,42 @@ export class GNMBodySolver {
     if (Math.abs(minY) > 1e-4 && Number.isFinite(minY)) {
       for (let i = 0; i < this.numVertices; i++) vb[i * 3 + 1] -= minY;
       for (let j = 0; j < this.numControlJoints; j++) jb[j * 3 + 1] -= minY;
+    }
+  }
+
+  /**
+   * Apply tongue length/width/thickness proportions in neutral bind space BEFORE
+   * OpenXR tongue curl/waggle expressions so bent tongues never shear along +Z.
+   */
+  _applyTongueDeforms(regions) {
+    if (
+      !regions ||
+      this.tongueIndices.length === 0 ||
+      (!regions.reg_tongue_len && !regions.reg_tongue_width && !regions.reg_tongue_thick)
+    ) {
+      return;
+    }
+    const vb = this.vBind;
+    const tIdx = this.tongueIndices;
+    const tCount = tIdx.length;
+    let minZ = Infinity;
+    let sumX = 0, sumY = 0;
+    for (let i = 0; i < tCount; i++) {
+      const v3 = tIdx[i] * 3;
+      sumX += vb[v3];
+      sumY += vb[v3 + 1];
+      if (vb[v3 + 2] < minZ) minZ = vb[v3 + 2];
+    }
+    const avgX = sumX / tCount;
+    const avgY = sumY / tCount;
+    const sLen = regions.reg_tongue_len ? Math.pow(2.0, regions.reg_tongue_len * 0.72) : 1.0;
+    const sWid = regions.reg_tongue_width ? Math.pow(2.0, regions.reg_tongue_width * 0.58) : 1.0;
+    const sThk = regions.reg_tongue_thick ? Math.pow(2.0, regions.reg_tongue_thick * 0.58) : 1.0;
+    for (let i = 0; i < tCount; i++) {
+      const v3 = tIdx[i] * 3;
+      if (sWid !== 1.0) vb[v3] = avgX + (vb[v3] - avgX) * sWid;
+      if (sThk !== 1.0) vb[v3 + 1] = avgY + (vb[v3 + 1] - avgY) * sThk;
+      if (sLen !== 1.0) vb[v3 + 2] = minZ + (vb[v3 + 2] - minZ) * sLen;
     }
   }
 
@@ -766,6 +774,12 @@ export class GNMBodySolver {
           jb[i] += c * idJB[jbOff + i];
         }
       }
+    }
+
+    // Apply Tongue Proportions in neutral bind pose BEFORE OpenXR expressions so
+    // curled/waggled tongues never shear, then expressions, then Head/Body regional scaling
+    if (regions) {
+      this._applyTongueDeforms(regions);
     }
 
     // Apply OpenXR facial expressions & pupil dilation BEFORE regional head scaling so

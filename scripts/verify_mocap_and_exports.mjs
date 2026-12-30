@@ -239,6 +239,45 @@ for (let y = 4; y < 14; y++) {
 }
 const camT = analyzeMouthPixels(pinkTongue, W, H, true);
 assert.ok(camT.out > 0.35 && camT.left > camT.right, `Pink tongue left ROI should detect out & left: ${JSON.stringify(camT)}`);
+
+// 2c. Adversarial regressions: dim warm shadow rejection, mid-blink calibration cap,
+//     overlay release during face occlusion, and gaze-vs-wink isolation
+const dimWarmShadow = new Uint8Array(W * H * 4);
+for (let i = 0; i < W * H; i++) {
+  dimWarmShadow[i * 4] = 102; dimWarmShadow[i * 4 + 1] = 72; dimWarmShadow[i * 4 + 2] = 68; dimWarmShadow[i * 4 + 3] = 255;
+}
+assert.equal(analyzeMouthPixels(dimWarmShadow, W, H, true).out, 0, 'Dim warm mouth shadow must not false-trigger tongue');
+
+const calBlinkRet = new GNMMocapRetargeter(solver);
+calBlinkRet.calibrateNeutral({ eyeBlinkLeft: 0.95, jawOpen: 0.85 });
+const afterCalBlink = calBlinkRet.processFrame({
+  timeSec: 0.1,
+  mode: 'face',
+  mirrorCamera: false,
+  arkitScores: { eyeBlinkLeft: 0.85, jawOpen: 0.75 },
+});
+assert.ok(afterCalBlink.expressions[exprPack.nameToIndex['eyes_closed_l']] > 0.9, 'Mid-blink calibration must not kill future blinks');
+assert.ok(afterCalBlink.expressions[exprPack.nameToIndex['jaw_drop']] > 0.7, 'Mid-speech calibration must not kill jaw opening');
+
+// Overlay non-stickiness during face occlusion (manualTongue released while arkitScores=null)
+const occRet = new GNMMocapRetargeter(solver);
+occRet.processFrame({ timeSec: 0.1, mode: 'face', arkitScores: {}, manualTongue: { out: 1.0, x: 0, y: 0 } });
+occRet.processFrame({ timeSec: 0.15, mode: 'face', arkitScores: null, manualTongue: { out: 0, x: 0, y: 0 } });
+assert.equal(occRet.rawExpr[exprPack.nameToIndex['tongue_out']], 0, 'Released Tongue Touch Pad must not stick during face occlusion');
+
+// Looking down with slight L/R gaze jitter must NOT trigger a false winkBoost
+const gazeRet = new GNMMocapRetargeter(solver);
+gazeRet.setFaceConfig({ gain: 1.0, punchyCurve: false, winkBoost: 0.7, eyelidFollowGaze: true, eyeGain: 1.0 });
+const gazeRes = gazeRet.processFrame({
+  timeSec: 0.1,
+  mode: 'face',
+  mirrorCamera: false,
+  arkitScores: { eyeLookDownLeft: 0.45, eyeLookDownRight: 0.20, eyeBlinkLeft: 0, eyeBlinkRight: 0 },
+});
+const gL = gazeRes.expressions[exprPack.nameToIndex['eyes_closed_l']];
+const gR = gazeRes.expressions[exprPack.nameToIndex['eyes_closed_r']];
+assert.ok(gL < 0.20 && gR > 0.04, `Looking down jitter should not amplify into fake wink (L=${gL}, R=${gR})`);
+
 console.log(
   `Expressive Face & Tongue verified: winkRatio=${(blinkL / Math.max(0.01, blinkR)).toFixed(2)}x, pupilDil=${winkRes.pupilDilation.toFixed(2)}, camTongueOut=${camT.out.toFixed(2)}`
 );
@@ -262,6 +301,7 @@ demoTake.trimOutSec = 3.2;
 const trimmed = getTrimmedTakeData(demoTake);
 assert.ok(Math.abs(trimmed.durationSec - 2.7) < 1e-4);
 assert.equal(trimmed.frameCount, 82);
+assert.ok(trimmed.pupils && trimmed.pupils.length === 82, 'Trimmed take must preserve pupil dilation track');
 assert.ok(trimmed.hasAudio && trimmed.audioWav);
 const wavDv = new DataView(trimmed.audioWav);
 const wavDataBytes = wavDv.getUint32(40, true);
@@ -272,7 +312,7 @@ console.log(`Trimmed take: ${trimmed.durationSec.toFixed(2)}s, ${trimmed.frameCo
 const divaState = createEmptyState();
 divaState.sliders = { ...ARCHETYPE_PRESETS.find((p) => p.id === 'hyper_diva').values };
 
-// 4a. Animated Rigged GLB with TEXCOORD_0 UVs & Sparse Morph Targets
+// 4a. Animated Rigged GLB with Painted Anatomy COLOR_0, glossy Cornea mesh, TEXCOORD_0 UVs & Sparse Morphs (+ pupils_000)
 const glb = buildAnimatedTakeGLB(solver, exprPack, divaState, demoTake);
 const glbDv = new DataView(glb.bytes.buffer, glb.bytes.byteOffset, glb.bytes.byteLength);
 assert.equal(glbDv.getUint32(0, true), 0x46546c67, 'GLB magic must be glTF');
@@ -282,7 +322,11 @@ const jsonLen = glbDv.getUint32(12, true);
 assert.equal(glbDv.getUint32(16, true), 0x4e4f534a, 'First chunk must be JSON');
 const gltfJson = JSON.parse(new TextDecoder().decode(glb.bytes.subarray(20, 20 + jsonLen)));
 assert.equal(gltfJson.skins[0].joints.length, 64);
+assert.equal(gltfJson.meshes.length, 2, 'GLB must split Painted Anatomy mesh and transparent cornea mesh');
+assert.equal(gltfJson.materials[1].alphaMode, 'BLEND', 'Cornea material must use BLEND transparency');
 assert.ok(gltfJson.meshes[0].primitives[0].attributes.TEXCOORD_0 !== undefined, 'GLB must include TEXCOORD_0 UVs');
+assert.ok(gltfJson.meshes[0].primitives[0].attributes.COLOR_0 !== undefined, 'GLB must include Painted Anatomy COLOR_0');
+assert.ok(gltfJson.meshes[0].extras.targetNames.includes('pupils_000'), 'GLB must include pupils_000 morph target');
 const morphTargets = gltfJson.meshes[0].primitives[0].targets;
 assert.ok(morphTargets.length >= 6, 'GLB must include active facial morph targets');
 for (const mt of morphTargets) {
@@ -293,7 +337,7 @@ for (const mt of morphTargets) {
 assert.ok(gltfJson.animations[0].channels.some((c) => c.target.path === 'weights'), 'GLB must animate facial weights');
 assert.ok(gltfJson.animations[0].channels.some((c) => c.target.path === 'rotation'), 'GLB must animate skeleton rotations');
 console.log(
-  `GLB verified: ${(glb.bytes.byteLength / 1048576).toFixed(2)} MB (with UDIM TEXCOORD_0 & ${glb.morphCount} sparse morph targets), 64 joints, ${gltfJson.animations[0].channels.length} channels`
+  `GLB verified: ${(glb.bytes.byteLength / 1048576).toFixed(2)} MB (Painted Anatomy COLOR_0 + cornea + UDIM UVs & ${glb.morphCount} sparse morphs incl. pupils_000), 64 joints`
 );
 
 // 4b. BVH
@@ -313,19 +357,20 @@ assert.ok(wav && wav.bytes.byteLength > 44);
 assert.equal(new TextDecoder().decode(wav.bytes.subarray(0, 4)), 'RIFF');
 assert.equal(new TextDecoder().decode(wav.bytes.subarray(8, 12)), 'WAVE');
 
-// 4d. GNM Native JSON
+// 4d. GNM Native JSON (incl. pupil_dilation)
 const gnmJson = buildTakeGNMJson(solver, exprPack, divaState, demoTake);
 const parsedTake = JSON.parse(gnmJson.text);
 assert.equal(parsedTake.frames.length, trimmed.frameCount);
 assert.equal(parsedTake.frames[0].rotations_bone_aligned_64x3.length, 64);
 assert.equal(parsedTake.frames[0].openxr_68.length, 68);
+assert.equal(typeof parsedTake.frames[0].pupil_dilation, 'number');
 assert.equal(parsedTake.frames[0].gnm_expression_pca_383.length, 383);
 
-// 4e. Facial CSV
+// 4e. Facial CSV (incl. pupil_dilation column)
 const csv = buildTakeFacialCSV(exprPack, demoTake);
 const csvLines = csv.text.trim().split('\n');
 assert.equal(csvLines.length, trimmed.frameCount + 1);
-assert.ok(csvLines[0].includes('jaw_drop'));
+assert.ok(csvLines[0].includes('jaw_drop') && csvLines[0].endsWith(',pupil_dilation'));
 
 // 4f. Studio ZIP Bundle & Blender 3/4/5 import script compatibility
 const zip = buildTakeZipBundle(solver, exprPack, divaState, demoTake);
