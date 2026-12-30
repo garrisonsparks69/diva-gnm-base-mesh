@@ -650,12 +650,24 @@ export class GNMBodySolver {
     }
   }
 
+  setExpressionPack(pack) {
+    this.expressionPack = pack || null;
+  }
+
   /**
    * Evaluate 3D vertices for packed identity vector [numIdentity],
-   * optional regional anatomical proportions, optional bone-aligned rotations
-   * [64 * 3], and optional symmetry mode.
+   * optional bone-aligned rotations [64 * 3], optional symmetry mode,
+   * optional regional anatomical proportions, optional OpenXR 68 facial
+   * expression weights, and optional root translation [3].
    */
-  evaluate(packedIdentity, rotationsBone = null, enforceSymmetry = false, regions = null) {
+  evaluate(
+    packedIdentity,
+    rotationsBone = null,
+    enforceSymmetry = false,
+    regions = null,
+    openxrWeights = null,
+    rootTranslation = null
+  ) {
     const V = this.numVertices;
     const J = this.numControlJoints;
     const D = this.numDeformationJoints;
@@ -700,6 +712,12 @@ export class GNMBodySolver {
       }
     }
 
+    // Apply OpenXR facial expressions BEFORE regional head scaling so giant/tiny
+    // stylized heads scale facial deformation cleanly around the head joint
+    if (openxrWeights && this.expressionPack) {
+      this.expressionPack.applyToVertices(openxrWeights, this.vBind);
+    }
+
     // Apply mocap-compatible regional proportions
     if (regions) {
       this._applyRegionalDeforms(regions);
@@ -726,6 +744,11 @@ export class GNMBodySolver {
         }
       }
     }
+    if (!hasPose && rootTranslation) {
+      if (rootTranslation[0] !== 0 || rootTranslation[1] !== 0 || rootTranslation[2] !== 0) {
+        hasPose = true;
+      }
+    }
     this.hasPoseActive = hasPose;
 
     if (!hasPose) {
@@ -735,24 +758,32 @@ export class GNMBodySolver {
 
     // Convert bone-aligned rotations to world-aligned: r_world = B @ r_bone
     const B = this.boneOrientations;
-    for (let j = 0; j < J; j++) {
-      const r3 = j * 3;
-      const b9 = j * 9;
-      const bx = rotationsBone[r3], by = rotationsBone[r3 + 1], bz = rotationsBone[r3 + 2];
-      const wx = B[b9]     * bx + B[b9 + 1] * by + B[b9 + 2] * bz;
-      const wy = B[b9 + 3] * bx + B[b9 + 4] * by + B[b9 + 5] * bz;
-      const wz = B[b9 + 6] * bx + B[b9 + 7] * by + B[b9 + 8] * bz;
-      this.rotWorld[r3] = wx;
-      this.rotWorld[r3 + 1] = wy;
-      this.rotWorld[r3 + 2] = wz;
-      axisAngleToRotMat(wx, wy, wz, this.localR, b9);
+    if (rotationsBone) {
+      for (let j = 0; j < J; j++) {
+        const r3 = j * 3;
+        const b9 = j * 9;
+        const bx = rotationsBone[r3], by = rotationsBone[r3 + 1], bz = rotationsBone[r3 + 2];
+        const wx = B[b9]     * bx + B[b9 + 1] * by + B[b9 + 2] * bz;
+        const wy = B[b9 + 3] * bx + B[b9 + 4] * by + B[b9 + 5] * bz;
+        const wz = B[b9 + 6] * bx + B[b9 + 7] * by + B[b9 + 8] * bz;
+        this.rotWorld[r3] = wx;
+        this.rotWorld[r3 + 1] = wy;
+        this.rotWorld[r3 + 2] = wz;
+        axisAngleToRotMat(wx, wy, wz, this.localR, b9);
+      }
+    } else {
+      this.rotWorld.fill(0);
+      for (let j = 0; j < J; j++) axisAngleToRotMat(0, 0, 0, this.localR, j * 9);
     }
 
     // Forward kinematics over 64 control joints
     for (let k = 0; k < 9; k++) this.worldR[k] = this.localR[k];
-    this.worldT[0] = this.jBind[0];
-    this.worldT[1] = this.jBind[1];
-    this.worldT[2] = this.jBind[2];
+    const tx = rootTranslation ? rootTranslation[0] : 0;
+    const ty = rootTranslation ? rootTranslation[1] : 0;
+    const tz = rootTranslation ? rootTranslation[2] : 0;
+    this.worldT[0] = this.jBind[0] + tx;
+    this.worldT[1] = this.jBind[1] + ty;
+    this.worldT[2] = this.jBind[2] + tz;
 
     for (let j = 1; j < J; j++) {
       const p = this.jointParents[j];

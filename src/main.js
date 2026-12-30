@@ -31,6 +31,7 @@ import {
   shareOrDownloadFile,
 } from './gnm/exporter.js';
 import { SculptViewport } from './viewport/scene.js';
+import { MocapStudioController } from './mocap/controller.js';
 
 const MODEL_URL = './assets/gnm_body_sculpt.bin.gz';
 const AUTOSAVE_KEY = 'diva_gnm_autosave_v2';
@@ -51,6 +52,7 @@ const BRUSHES = [
 
 let solver = null;
 let viewport = null;
+let mocapStudio = null;
 let state = createEmptyState();
 let activeTab = 'start';
 let activeArchetype = 'neutral';
@@ -187,7 +189,8 @@ function loadAutosave() {
 }
 
 function syncSculptModeUI() {
-  const active = sculptTool.enabled && state.pose !== 'mocap';
+  const mocapActive = Boolean(mocapStudio && mocapStudio.isControllingPose());
+  const active = sculptTool.enabled && state.pose !== 'mocap' && !mocapActive;
   elBtnVpSculpt.setAttribute('aria-pressed', String(active));
   elStage.classList.toggle('sculpt-active', active);
   if (viewport) {
@@ -213,10 +216,16 @@ function syncSculptModeUI() {
 }
 
 function setSculptEnabled(enabled, announce = false) {
-  if (enabled && state.pose === 'mocap') {
-    state.pose = 'apose';
-    updateMocapLoop();
-    evaluateAndRender();
+  if (enabled) {
+    if (mocapStudio && mocapStudio.isControllingPose()) {
+      mocapStudio.stopCamera();
+      mocapStudio.stopPlayback();
+    }
+    if (state.pose === 'mocap') {
+      state.pose = 'apose';
+      updateMocapLoop();
+      evaluateAndRender();
+    }
   }
   sculptTool.enabled = Boolean(enabled);
   syncSculptModeUI();
@@ -231,13 +240,18 @@ function setSculptEnabled(enabled, announce = false) {
 
 function updateMocapLoop() {
   if (!viewport) return;
-  if (state.pose === 'mocap') {
+  const studioDriving = Boolean(mocapStudio && mocapStudio.isControllingPose());
+
+  if (studioDriving) {
+    viewport.setFrameCallback((nowSec) => {
+      if (mocapStudio) mocapStudio.tick(nowSec);
+    });
+  } else if (state.pose === 'mocap') {
     mocapStartSec = performance.now() * 0.001;
     viewport.setFrameCallback((nowSec) => {
       if (!solver || state.pose !== 'mocap') return;
       const elapsed = nowSec - mocapStartSec;
       const { packedIdentity, regions, rotationsBone } = buildSolverInputs(state, solver, elapsed);
-      // Do not enforce symmetric post-pass during asymmetric walk/wave mocap playback!
       solver.evaluate(packedIdentity, rotationsBone, false, regions);
       viewport.updateGeometry();
     });
@@ -434,6 +448,7 @@ function clearSliderKeys(prefixOrList) {
 
 function renderActiveTab() {
   sliderRegistry.clear();
+  if (mocapStudio) mocapStudio.unmount();
   elDrawerBody.innerHTML = '';
 
   if (activeTab === 'start') {
@@ -446,6 +461,8 @@ function renderActiveTab() {
     renderBodyTab();
   } else if (activeTab === 'head') {
     renderHeadTab();
+  } else if (activeTab === 'mocap') {
+    if (mocapStudio) mocapStudio.mount(elDrawerBody);
   }
 }
 
@@ -1102,6 +1119,10 @@ function wireUIEvents() {
   // Pose A / T / Rig (Mocap Test)
   [elBtnPoseA, elBtnPoseT, elBtnPoseMocap].forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (mocapStudio && mocapStudio.isControllingPose()) {
+        mocapStudio.stopCamera();
+        mocapStudio.stopPlayback();
+      }
       const pose = btn.dataset.pose;
       if (state.pose === pose) return;
       if (pose !== 'mocap') pushUndo(captureSnapshot());
@@ -1367,6 +1388,25 @@ async function init() {
       }
       strokeStartSnapshot = null;
     };
+
+    mocapStudio = new MocapStudioController({
+      solver,
+      viewport,
+      getState: () => state,
+      onPoseOverrideChange: (isDriving) => {
+        if (isDriving && state.pose === 'mocap') {
+          state.pose = 'apose';
+        }
+        updateMocapLoop();
+        if (!isDriving) evaluateAndRender(false);
+      },
+      evaluateFrame: (rotationsBone, openxrWeights, rootTranslation) => {
+        const { packedIdentity, regions } = buildSolverInputs(state, solver);
+        solver.evaluate(packedIdentity, rotationsBone, false, regions, openxrWeights, rootTranslation);
+        viewport.updateGeometry();
+      },
+      showToast,
+    });
 
     renderActiveTab();
     evaluateAndRender();

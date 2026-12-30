@@ -125,6 +125,16 @@
             </button>
           </div>
 
+          <!-- Floating Camera PiP Preview (shown during live mocap) -->
+          <div id="mocap-pip" class="mocap-pip" hidden>
+            <video id="mocap-video" class="mocap-video mirrored" autoplay playsinline muted></video>
+            <span id="mocap-rec-badge" class="mocap-rec-badge" hidden>REC</span>
+            <button id="btn-pip-flip" class="pip-flip-btn" type="button" title="Switch Front / Rear Camera">⇄</button>
+          </div>
+
+          <!-- 3-2-1 Countdown Overlay -->
+          <div id="mocap-countdown" class="mocap-countdown" hidden>3</div>
+
           <!-- Loading Overlay -->
           <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite">
             <div class="loading-card">
@@ -190,6 +200,7 @@
             <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="sculpt">Sculpt</button>
             <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="body">Body</button>
             <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="head">Head</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="mocap">Mocap</button>
           </nav>
 
           <!-- Scrollable Control Panels -->
@@ -291,6 +302,61 @@
             <input id="input-import-json" type="file" accept=".json,application/json" hidden />
             <button id="btn-import-json" class="secondary-btn btn-lg" type="button">
               Import GNM .JSON Preset
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Export Mocap Take Modal Sheet -->
+    <div id="take-export-modal" class="modal-backdrop" hidden>
+      <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="take-export-title">
+        <div class="modal-header">
+          <div>
+            <h2 id="take-export-title">Export Mocap Take</h2>
+            <p id="take-export-summary" class="modal-sub">Trimmed take · 30 fps</p>
+          </div>
+          <button id="btn-close-take-export" class="icon-close-btn" type="button" aria-label="Close take export modal">✕</button>
+        </div>
+
+        <div class="modal-content">
+          <div class="blender-tip">
+            <strong>Studio Bundle (.ZIP):</strong> Includes animated rigged <code>.glb</code> (character + skeleton + facial morph targets), <code>.bvh</code>, frame-synced <code>.wav</code> voice, <code>_gnm.json</code> (383-dim PCA), <code>_face.csv</code>, and <code>import_take_blender.py</code>.
+          </div>
+
+          <div class="export-actions">
+            <button id="btn-take-export-zip" class="primary-btn btn-lg" type="button">
+              Download Complete Studio Bundle (.ZIP)
+            </button>
+            <button id="btn-take-share-zip" class="secondary-btn btn-lg" type="button" hidden>
+              Share Studio Bundle (.ZIP)
+            </button>
+          </div>
+
+          <div class="section-head" style="margin: 2px 0 -4px;">
+            <span class="section-title">Individual Software Formats</span>
+          </div>
+
+          <div class="format-grid">
+            <button id="btn-take-export-glb" class="format-btn" type="button">
+              <span class="format-ext">.GLB</span>
+              <span class="format-desc">Blender · Unreal · Unity · Godot</span>
+            </button>
+            <button id="btn-take-export-bvh" class="format-btn" type="button">
+              <span class="format-ext">.BVH</span>
+              <span class="format-desc">Maya · MotionBuilder · Blender</span>
+            </button>
+            <button id="btn-take-export-wav" class="format-btn" type="button">
+              <span class="format-ext">.WAV</span>
+              <span class="format-desc">Synced 16-bit PCM Voice</span>
+            </button>
+            <button id="btn-take-export-json" class="format-btn" type="button">
+              <span class="format-ext">GNM .JSON</span>
+              <span class="format-desc">64-Joint + 383 PCA Python</span>
+            </button>
+            <button id="btn-take-export-csv" class="format-btn format-btn-wide" type="button">
+              <span class="format-ext">Face .CSV</span>
+              <span class="format-desc">68 OpenXR Facial Blendshape Table</span>
             </button>
           </div>
         </div>

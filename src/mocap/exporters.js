@@ -1,0 +1,777 @@
+/**
+ * Multi-software Motion Capture & Voice Take Exporters for Diva GNM Base Mesh:
+ *  - Animated Rigged .GLB (glTF 2.0 binary: custom sculpted character + 64-joint
+ *    skinning + skeletal keyframes + animated OpenXR facial morph targets)
+ *    for Blender, Unreal Engine, Unity, Godot, and Maya
+ *  - .BVH (Biovision Hierarchy skeletal mocap, ZXY Euler degrees)
+ *  - .WAV (16-bit PCM voice audio, sample-aligned to Trim In/Out)
+ *  - GNM Native .JSON (64x3 bone-aligned rotations + 68 OpenXR + 383 GNM PCA)
+ *  - Facial .CSV (frame-by-frame OpenXR expression weights)
+ *  - .ZIP Studio Take Bundle (all of the above + Blender auto-sync .py script)
+ */
+
+import { zipSync, strToU8 } from 'fflate';
+import { buildSolverInputs } from '../gnm/controls.js';
+import { float32ToBase64 } from '../gnm/exporter.js';
+import { getTrimmedTakeData } from './takes.js';
+
+function boneAxisAngleToWorldAxisAngle(solver, j, bx, by, bz) {
+  const B = solver.boneOrientations;
+  const b9 = j * 9;
+  return [
+    B[b9] * bx + B[b9 + 1] * by + B[b9 + 2] * bz,
+    B[b9 + 3] * bx + B[b9 + 4] * by + B[b9 + 5] * bz,
+    B[b9 + 6] * bx + B[b9 + 7] * by + B[b9 + 8] * bz,
+  ];
+}
+
+function axisAngleToQuat(wx, wy, wz) {
+  const theta = Math.hypot(wx, wy, wz);
+  if (theta < 1e-8) return [0, 0, 0, 1];
+  const half = theta * 0.5;
+  const s = Math.sin(half) / theta;
+  return [wx * s, wy * s, wz * s, Math.cos(half)];
+}
+
+function axisAngleToMat3(wx, wy, wz) {
+  const theta = Math.hypot(wx, wy, wz);
+  if (theta < 1e-8) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const inv = 1 / theta;
+  const kx = wx * inv, ky = wy * inv, kz = wz * inv;
+  const s = Math.sin(theta), omc = 1 - Math.cos(theta);
+  return [
+    1 + omc * (kx * kx - 1), -s * kz + omc * kx * ky,  s * ky + omc * kx * kz,
+     s * kz + omc * ky * kx, 1 + omc * (ky * ky - 1), -s * kx + omc * ky * kz,
+    -s * ky + omc * kz * kx,  s * kx + omc * kz * ky, 1 + omc * (kz * kz - 1),
+  ];
+}
+
+/**
+ * Decompose rotation matrix R = Rz(z) * Rx(x) * Ry(y) into ZXY Euler degrees
+ * (standard BVH Zrotation Xrotation Yrotation convention).
+ */
+export function mat3ToEulerZXYDeg(R) {
+  // R[7] = R_21 = sin(x)
+  const sx = Math.max(-1, Math.min(1, R[7]));
+  const x = Math.asin(sx);
+  let y, z;
+  if (Math.abs(sx) < 0.99999) {
+    z = Math.atan2(-R[1], R[4]);
+    y = Math.atan2(-R[6], R[8]);
+  } else {
+    z = Math.atan2(R[3], R[0]);
+    y = 0;
+  }
+  const rad2deg = 180 / Math.PI;
+  return [z * rad2deg, x * rad2deg, y * rad2deg];
+}
+
+function safeSlug(name) {
+  return (name || 'diva_take')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'diva_take';
+}
+
+// ============================================================================
+// 1. Animated Rigged glTF 2.0 Binary (.GLB)
+// ============================================================================
+export function buildAnimatedTakeGLB(solver, exprPack, state, rawTake) {
+  const take = getTrimmedTakeData(rawTake);
+  const { packedIdentity, regions } = buildSolverInputs(state, solver);
+
+  // Evaluate neutral bind pose for the user's current sculpted/hyper-unreal character
+  solver.evaluate(packedIdentity, null, state.symmetry, regions, null, null);
+  solver.computeNormals();
+
+  const V = solver.numVertices;
+  const J = solver.numControlJoints;
+  const N = take.frameCount;
+
+  const bindPositions = new Float32Array(solver.vBind);
+  const bindNormals = new Float32Array(solver.vNorm);
+  const bindJoints = new Float64Array(solver.jBind);
+  const triangles = new Uint32Array(solver.triangles);
+
+  // Build per-vertex skinning weights collapsed cleanly onto the 64 control joints (top 4)
+  const joints0 = new Uint8Array(V * 4);
+  const weights0 = new Float32Array(V * 4);
+  const ctrlMap = solver.rigCtrlIdx;
+  const sj = solver.sparseJoints;
+  const sw = solver.sparseWeights;
+  const accumJ = new Int32Array(5);
+  const accumW = new Float32Array(5);
+
+  for (let v = 0; v < V; v++) {
+    let count = 0;
+    const v5 = v * 5;
+    for (let k = 0; k < 5; k++) {
+      const w = sw[v5 + k];
+      if (w <= 1e-6) break;
+      const cj = ctrlMap[sj[v5 + k]];
+      let found = -1;
+      for (let a = 0; a < count; a++) {
+        if (accumJ[a] === cj) { found = a; break; }
+      }
+      if (found >= 0) accumW[found] += w;
+      else { accumJ[count] = cj; accumW[count] = w; count++; }
+    }
+    // Sort descending & keep top 4 normalized
+    for (let i = 0; i < count; i++) {
+      for (let j = i + 1; j < count; j++) {
+        if (accumW[j] > accumW[i]) {
+          const tw = accumW[i]; accumW[i] = accumW[j]; accumW[j] = tw;
+          const tj = accumJ[i]; accumJ[i] = accumJ[j]; accumJ[j] = tj;
+        }
+      }
+    }
+    const keep = Math.min(4, count);
+    let sum = 0;
+    for (let k = 0; k < keep; k++) sum += accumW[k];
+    const inv = sum > 1e-8 ? 1 / sum : 1;
+    const v4 = v * 4;
+    for (let k = 0; k < keep; k++) {
+      joints0[v4 + k] = accumJ[k];
+      weights0[v4 + k] = accumW[k] * inv;
+    }
+    if (keep === 0) {
+      joints0[v4] = 0;
+      weights0[v4] = 1;
+    }
+  }
+
+  // Compute inverse bind matrices (64 x mat4 column-major)
+  const invBindMats = new Float32Array(J * 16);
+  for (let j = 0; j < J; j++) {
+    const o = j * 16;
+    invBindMats[o] = 1; invBindMats[o + 5] = 1; invBindMats[o + 10] = 1; invBindMats[o + 15] = 1;
+    invBindMats[o + 12] = -bindJoints[j * 3];
+    invBindMats[o + 13] = -bindJoints[j * 3 + 1];
+    invBindMats[o + 14] = -bindJoints[j * 3 + 2];
+  }
+
+  // Select active facial expression morph targets used in this take (keeps GLB lean & fast!)
+  const activeExprIndices = [];
+  if (exprPack) {
+    const E = exprPack.numExpressions;
+    for (let k = 0; k < E; k++) {
+      let maxW = 0;
+      for (let f = 0; f < N; f++) {
+        const w = Math.abs(take.expressions[f * E + k]);
+        if (w > maxW) maxW = w;
+      }
+      if (maxW > 0.015) activeExprIndices.push(k);
+    }
+  }
+  const headScaleFactor = regions && regions.reg_head_scale
+    ? Math.pow(2.0, regions.reg_head_scale * 0.65)
+    : 1.0;
+
+  // Binary buffer builder (4-byte aligned chunks)
+  const binChunks = [];
+  let binLen = 0;
+  const bufferViews = [];
+  const accessors = [];
+
+  const addBufferView = (typedArray, target = undefined) => {
+    const pad = (4 - (binLen % 4)) % 4;
+    if (pad) {
+      binChunks.push(new Uint8Array(pad));
+      binLen += pad;
+    }
+    const byteOffset = binLen;
+    const u8 = new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
+    binChunks.push(u8);
+    binLen += u8.byteLength;
+    const bv = { buffer: 0, byteOffset, byteLength: u8.byteLength };
+    if (target !== undefined) bv.target = target;
+    const idx = bufferViews.length;
+    bufferViews.push(bv);
+    return idx;
+  };
+
+  const computeMinMaxVec3 = (arr) => {
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < arr.length; i += 3) {
+      if (arr[i] < min[0]) min[0] = arr[i];
+      if (arr[i + 1] < min[1]) min[1] = arr[i + 1];
+      if (arr[i + 2] < min[2]) min[2] = arr[i + 2];
+      if (arr[i] > max[0]) max[0] = arr[i];
+      if (arr[i + 1] > max[1]) max[1] = arr[i + 1];
+      if (arr[i + 2] > max[2]) max[2] = arr[i + 2];
+    }
+    return { min, max };
+  };
+
+  const addAccessor = (bvIdx, componentType, count, type, minMax = null) => {
+    const acc = { bufferView: bvIdx, componentType, count, type };
+    if (minMax) {
+      acc.min = minMax.min;
+      acc.max = minMax.max;
+    }
+    const idx = accessors.length;
+    accessors.push(acc);
+    return idx;
+  };
+
+  // Mesh geometry buffers
+  const bvPos = addBufferView(bindPositions, 34962);
+  const accPos = addAccessor(bvPos, 5126, V, 'VEC3', computeMinMaxVec3(bindPositions));
+  const bvNorm = addBufferView(bindNormals, 34962);
+  const accNorm = addAccessor(bvNorm, 5126, V, 'VEC3');
+  const bvJ0 = addBufferView(joints0, 34962);
+  const accJ0 = addAccessor(bvJ0, 5121, V, 'VEC4');
+  const bvW0 = addBufferView(weights0, 34962);
+  const accW0 = addAccessor(bvW0, 5126, V, 'VEC4');
+  const bvIdx = addBufferView(triangles, 34963);
+  const accIdx = addAccessor(bvIdx, 5125, triangles.length, 'SCALAR');
+  const bvIBM = addBufferView(invBindMats);
+  const accIBM = addAccessor(bvIBM, 5126, J, 'MAT4');
+
+  // Morph targets (glTF 2.0 dense POSITION delta accessors for active facial shapes)
+  const targets = [];
+  const targetNames = [];
+  for (const k of activeExprIndices) {
+    const sh = exprPack.shapes[k];
+    const dense = new Float32Array(V * 3);
+    const sc = sh.scale * headScaleFactor;
+    for (let i = 0; i < sh.count; i++) {
+      const v3 = sh.indices[i] * 3;
+      const d3 = i * 3;
+      dense[v3]     = sh.deltas[d3] * sc;
+      dense[v3 + 1] = sh.deltas[d3 + 1] * sc;
+      dense[v3 + 2] = sh.deltas[d3 + 2] * sc;
+    }
+    const bvT = addBufferView(dense, 34962);
+    const accT = addAccessor(bvT, 5126, V, 'VEC3', computeMinMaxVec3(dense));
+    targets.push({ POSITION: accT });
+    targetNames.push(sh.name);
+  }
+
+  // Scene hierarchy: node 0 = root container, nodes 1..64 = 64 joints, node 65 = skinned mesh
+  const nodes = [];
+  const jointNodeIndices = [];
+  const childrenMap = Array.from({ length: J }, () => []);
+  for (let j = 1; j < J; j++) {
+    const p = solver.jointParents[j];
+    if (p >= 0 && p < J) childrenMap[p].push(j + 1);
+  }
+
+  // Node 0: character root
+  nodes.push({
+    name: safeSlug(take.name),
+    children: [1, J + 1], // hips joint + skinned mesh
+  });
+
+  // Nodes 1..64: GNM skeleton joints
+  for (let j = 0; j < J; j++) {
+    jointNodeIndices.push(j + 1);
+    const p = solver.jointParents[j];
+    const j3 = j * 3;
+    const tx = j === 0 ? bindJoints[0] : bindJoints[j3] - bindJoints[p * 3];
+    const ty = j === 0 ? bindJoints[1] : bindJoints[j3 + 1] - bindJoints[p * 3 + 1];
+    const tz = j === 0 ? bindJoints[2] : bindJoints[j3 + 2] - bindJoints[p * 3 + 2];
+    const node = {
+      name: solver.jointNames[j],
+      translation: [tx, ty, tz],
+      rotation: [0, 0, 0, 1],
+    };
+    if (childrenMap[j].length > 0) node.children = childrenMap[j];
+    nodes.push(node);
+  }
+
+  // Node 65: Skinned Mesh
+  const meshNodeIdx = J + 1;
+  nodes.push({
+    name: 'diva_gnm_mesh',
+    mesh: 0,
+    skin: 0,
+  });
+
+  // Animation channels & samplers
+  const bvTimes = addBufferView(take.timestamps);
+  const accTimes = addAccessor(bvTimes, 5126, N, 'SCALAR', {
+    min: [take.timestamps[0]],
+    max: [take.timestamps[N - 1]],
+  });
+
+  const samplers = [];
+  const channels = [];
+
+  // Root hips translation track
+  const rootTransArr = new Float32Array(N * 3);
+  for (let f = 0; f < N; f++) {
+    rootTransArr[f * 3]     = bindJoints[0] + take.translations[f * 3];
+    rootTransArr[f * 3 + 1] = bindJoints[1] + take.translations[f * 3 + 1];
+    rootTransArr[f * 3 + 2] = bindJoints[2] + take.translations[f * 3 + 2];
+  }
+  const bvRootT = addBufferView(rootTransArr);
+  const accRootT = addAccessor(bvRootT, 5126, N, 'VEC3');
+  samplers.push({ input: accTimes, interpolation: 'LINEAR', output: accRootT });
+  channels.push({ sampler: samplers.length - 1, target: { node: 1, path: 'translation' } });
+
+  // Per-joint quaternion rotation tracks (include every animated joint)
+  const J3 = J * 3;
+  for (let j = 0; j < J; j++) {
+    let maxMag = 0;
+    for (let f = 0; f < N; f++) {
+      const o = f * J3 + j * 3;
+      const m = Math.abs(take.rotations[o]) + Math.abs(take.rotations[o + 1]) + Math.abs(take.rotations[o + 2]);
+      if (m > maxMag) maxMag = m;
+    }
+    if (j > 0 && maxMag < 1e-4) continue;
+
+    const quats = new Float32Array(N * 4);
+    let prevQ = [0, 0, 0, 1];
+    for (let f = 0; f < N; f++) {
+      const o = f * J3 + j * 3;
+      const [wx, wy, wz] = boneAxisAngleToWorldAxisAngle(
+        solver,
+        j,
+        take.rotations[o],
+        take.rotations[o + 1],
+        take.rotations[o + 2]
+      );
+      let q = axisAngleToQuat(wx, wy, wz);
+      // Keep quaternion hemisphere continuous for smooth SLERP in Blender/Unreal/Unity
+      if (q[0] * prevQ[0] + q[1] * prevQ[1] + q[2] * prevQ[2] + q[3] * prevQ[3] < 0) {
+        q = [-q[0], -q[1], -q[2], -q[3]];
+      }
+      prevQ = q;
+      quats[f * 4]     = q[0];
+      quats[f * 4 + 1] = q[1];
+      quats[f * 4 + 2] = q[2];
+      quats[f * 4 + 3] = q[3];
+    }
+    const bvQ = addBufferView(quats);
+    const accQ = addAccessor(bvQ, 5126, N, 'VEC4');
+    samplers.push({ input: accTimes, interpolation: 'LINEAR', output: accQ });
+    channels.push({ sampler: samplers.length - 1, target: { node: j + 1, path: 'rotation' } });
+  }
+
+  // Morph target weights track
+  if (activeExprIndices.length > 0) {
+    const M = activeExprIndices.length;
+    const E = exprPack.numExpressions;
+    const wTrack = new Float32Array(N * M);
+    for (let f = 0; f < N; f++) {
+      for (let m = 0; m < M; m++) {
+        wTrack[f * M + m] = take.expressions[f * E + activeExprIndices[m]];
+      }
+    }
+    const bvMW = addBufferView(wTrack);
+    const accMW = addAccessor(bvMW, 5126, wTrack.length, 'SCALAR');
+    samplers.push({ input: accTimes, interpolation: 'LINEAR', output: accMW });
+    channels.push({ sampler: samplers.length - 1, target: { node: meshNodeIdx, path: 'weights' } });
+  }
+
+  // Pad binary buffer to 4-byte boundary
+  const binPad = (4 - (binLen % 4)) % 4;
+  if (binPad) {
+    binChunks.push(new Uint8Array(binPad));
+    binLen += binPad;
+  }
+
+  const meshDef = {
+    name: 'diva_gnm_mesh',
+    primitives: [
+      {
+        attributes: {
+          POSITION: accPos,
+          NORMAL: accNorm,
+          JOINTS_0: accJ0,
+          WEIGHTS_0: accW0,
+        },
+        indices: accIdx,
+        material: 0,
+        ...(targets.length > 0 ? { targets } : {}),
+      },
+    ],
+    ...(targets.length > 0
+      ? {
+          weights: new Array(targets.length).fill(0),
+          extras: { targetNames },
+        }
+      : {}),
+  };
+
+  const gltf = {
+    asset: {
+      version: '2.0',
+      generator: 'Diva GNM Base Mesh (Google GNM Body v4)',
+    },
+    scene: 0,
+    scenes: [{ name: safeSlug(take.name), nodes: [0] }],
+    nodes,
+    materials: [
+      {
+        name: 'gnm_sculpt_clay',
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.76, 0.52, 0.44, 1.0],
+          metallicFactor: 0.0,
+          roughnessFactor: 0.62,
+        },
+      },
+    ],
+    meshes: [meshDef],
+    skins: [
+      {
+        name: 'gnm_body_rig',
+        inverseBindMatrices: accIBM,
+        skeleton: 1,
+        joints: jointNodeIndices,
+      },
+    ],
+    animations: [
+      {
+        name: safeSlug(take.name),
+        samplers,
+        channels,
+      },
+    ],
+    buffers: [{ byteLength: binLen }],
+    bufferViews,
+    accessors,
+  };
+
+  const jsonBytesRaw = new TextEncoder().encode(JSON.stringify(gltf));
+  const jsonPad = (4 - (jsonBytesRaw.byteLength % 4)) % 4;
+  const jsonChunkLen = jsonBytesRaw.byteLength + jsonPad;
+  const totalLen = 12 + 8 + jsonChunkLen + 8 + binLen;
+
+  const glb = new Uint8Array(totalLen);
+  const dv = new DataView(glb.buffer);
+
+  // GLB Header
+  dv.setUint32(0, 0x46546c67, true); // 'glTF'
+  dv.setUint32(4, 2, true);          // version 2
+  dv.setUint32(8, totalLen, true);
+
+  // JSON Chunk
+  dv.setUint32(12, jsonChunkLen, true);
+  dv.setUint32(16, 0x4e4f534a, true); // 'JSON'
+  glb.set(jsonBytesRaw, 20);
+  for (let i = 0; i < jsonPad; i++) glb[20 + jsonBytesRaw.byteLength + i] = 0x20; // space pad
+
+  // BIN Chunk
+  const binHeaderOff = 20 + jsonChunkLen;
+  dv.setUint32(binHeaderOff, binLen, true);
+  dv.setUint32(binHeaderOff + 4, 0x004e4942, true); // 'BIN\0'
+  let writeOff = binHeaderOff + 8;
+  for (const chunk of binChunks) {
+    glb.set(chunk, writeOff);
+    writeOff += chunk.byteLength;
+  }
+
+  return {
+    blob: new Blob([glb], { type: 'model/gltf-binary' }),
+    bytes: glb,
+    morphCount: targetNames.length,
+    frameCount: N,
+  };
+}
+
+// ============================================================================
+// 2. Biovision Hierarchy (.BVH) Skeletal Mocap
+// ============================================================================
+export function buildTakeBVH(solver, state, rawTake) {
+  const take = getTrimmedTakeData(rawTake);
+  const { packedIdentity, regions } = buildSolverInputs(state, solver);
+  solver.evaluate(packedIdentity, null, state.symmetry, regions, null, null);
+
+  const J = solver.numControlJoints;
+  const jb = solver.jBind;
+  const children = Array.from({ length: J }, () => []);
+  for (let j = 1; j < J; j++) {
+    const p = solver.jointParents[j];
+    if (p >= 0 && p < J) children[p].push(j);
+  }
+
+  const lines = ['HIERARCHY'];
+  const visitOrder = [];
+
+  const emitJoint = (j, depth) => {
+    const pad = '  '.repeat(depth);
+    const name = solver.jointNames[j];
+    visitOrder.push(j);
+    const p = solver.jointParents[j];
+    const ox = j === 0 ? jb[0] : jb[j * 3] - jb[p * 3];
+    const oy = j === 0 ? jb[1] : jb[j * 3 + 1] - jb[p * 3 + 1];
+    const oz = j === 0 ? jb[2] : jb[j * 3 + 2] - jb[p * 3 + 2];
+
+    lines.push(`${pad}${j === 0 ? 'ROOT' : 'JOINT'} ${name}`);
+    lines.push(`${pad}{`);
+    lines.push(`${pad}  OFFSET ${ox.toFixed(6)} ${oy.toFixed(6)} ${oz.toFixed(6)}`);
+    if (j === 0) {
+      lines.push(`${pad}  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation`);
+    } else {
+      lines.push(`${pad}  CHANNELS 3 Zrotation Xrotation Yrotation`);
+    }
+
+    if (children[j].length === 0) {
+      // Short tip End Site along parent->joint direction
+      const len = Math.hypot(ox, oy, oz) || 1;
+      const tip = 0.04;
+      lines.push(`${pad}  End Site`);
+      lines.push(`${pad}  {`);
+      lines.push(
+        `${pad}    OFFSET ${((ox / len) * tip).toFixed(6)} ${((oy / len) * tip).toFixed(6)} ${((oz / len) * tip).toFixed(6)}`
+      );
+      lines.push(`${pad}  }`);
+    } else {
+      for (const c of children[j]) emitJoint(c, depth + 1);
+    }
+    lines.push(`${pad}}`);
+  };
+
+  emitJoint(0, 0);
+
+  const N = take.frameCount;
+  const frameTime = 1.0 / (take.fps || 30);
+  lines.push('MOTION');
+  lines.push(`Frames: ${N}`);
+  lines.push(`Frame Time: ${frameTime.toFixed(6)}`);
+
+  const J3 = J * 3;
+  for (let f = 0; f < N; f++) {
+    const vals = [];
+    for (let k = 0; k < visitOrder.length; k++) {
+      const j = visitOrder[k];
+      if (j === 0) {
+        vals.push(
+          (jb[0] + take.translations[f * 3]).toFixed(5),
+          (jb[1] + take.translations[f * 3 + 1]).toFixed(5),
+          (jb[2] + take.translations[f * 3 + 2]).toFixed(5)
+        );
+      }
+      const o = f * J3 + j * 3;
+      const [wx, wy, wz] = boneAxisAngleToWorldAxisAngle(
+        solver,
+        j,
+        take.rotations[o],
+        take.rotations[o + 1],
+        take.rotations[o + 2]
+      );
+      const [rz, rx, ry] = mat3ToEulerZXYDeg(axisAngleToMat3(wx, wy, wz));
+      vals.push(rz.toFixed(4), rx.toFixed(4), ry.toFixed(4));
+    }
+    lines.push(vals.join(' '));
+  }
+
+  const text = lines.join('\n') + '\n';
+  return {
+    blob: new Blob([text], { type: 'text/plain;charset=utf-8' }),
+    text,
+    frameCount: N,
+  };
+}
+
+// ============================================================================
+// 3. GNM Native Take .JSON (for Python gnm_body / custom pipelines)
+// ============================================================================
+export function buildTakeGNMJson(solver, exprPack, state, rawTake) {
+  const take = getTrimmedTakeData(rawTake);
+  const { packedIdentity, regions } = buildSolverInputs(state, solver);
+  solver.evaluate(packedIdentity, null, state.symmetry, regions, null, null);
+
+  const N = take.frameCount;
+  const J = solver.numControlJoints;
+  const J3 = J * 3;
+  const E = exprPack ? exprPack.numExpressions : 68;
+
+  const frames = new Array(N);
+  for (let f = 0; f < N; f++) {
+    const rots = [];
+    for (let j = 0; j < J; j++) {
+      const o = f * J3 + j * 3;
+      rots.push([
+        Number(take.rotations[o].toFixed(5)),
+        Number(take.rotations[o + 1].toFixed(5)),
+        Number(take.rotations[o + 2].toFixed(5)),
+      ]);
+    }
+    const oxrSlice = take.expressions.subarray(f * E, (f + 1) * E);
+    const oxrArr = Array.from(oxrSlice, (v) => Number(v.toFixed(4)));
+    const pca383 = exprPack
+      ? Array.from(exprPack.toGnmPca383(oxrSlice), (v) => Number(v.toFixed(4)))
+      : null;
+
+    frames[f] = {
+      t: Number(take.timestamps[f].toFixed(4)),
+      translation: [
+        Number(take.translations[f * 3].toFixed(5)),
+        Number(take.translations[f * 3 + 1].toFixed(5)),
+        Number(take.translations[f * 3 + 2].toFixed(5)),
+      ],
+      rotations_bone_aligned_64x3: rots,
+      openxr_68: oxrArr,
+      ...(pca383 ? { gnm_expression_pca_383: pca383 } : {}),
+    };
+  }
+
+  const bindJoints64x3 = [];
+  for (let j = 0; j < J; j++) {
+    bindJoints64x3.push([
+      Number(solver.jBind[j * 3].toFixed(6)),
+      Number(solver.jBind[j * 3 + 1].toFixed(6)),
+      Number(solver.jBind[j * 3 + 2].toFixed(6)),
+    ]);
+  }
+
+  const doc = {
+    schema: 'diva-gnm-mocap-take-v1',
+    model: 'google/gnm-v4',
+    variant: 'body',
+    take: {
+      id: take.id,
+      name: take.name,
+      slate: take.slate,
+      takeNumber: take.takeNumber,
+      mode: take.mode,
+      tags: take.tags,
+      notes: take.notes,
+      fps: take.fps,
+      duration_sec: Number(take.durationSec.toFixed(4)),
+      frame_count: N,
+      has_audio: take.hasAudio,
+      audio_sample_rate: take.audioSampleRate,
+    },
+    character: {
+      gnm_identity_352: solver.toFullIdentity352(packedIdentity),
+      gnm_bind_joints_64x3: bindJoints64x3,
+      sculpt_deltas_f32_b64: solver.hasSculptDeltas() ? float32ToBase64(solver.sculptDeltas) : null,
+      joint_names: solver.jointNames,
+      openxr_expression_names: exprPack ? exprPack.expressionNames : [],
+    },
+    frames,
+  };
+
+  const text = JSON.stringify(doc);
+  return {
+    blob: new Blob([text], { type: 'application/json;charset=utf-8' }),
+    text,
+  };
+}
+
+// ============================================================================
+// 4. OpenXR Facial Blendshapes .CSV (Unreal / Blender / Maya table)
+// ============================================================================
+export function buildTakeFacialCSV(exprPack, rawTake) {
+  const take = getTrimmedTakeData(rawTake);
+  const names = exprPack
+    ? exprPack.expressionNames
+    : Array.from({ length: 68 }, (_, i) => `expr_${i}`);
+  const N = take.frameCount;
+  const E = names.length;
+  const fps = take.fps || 30;
+
+  const lines = [`Frame,TimeSec,Timecode,${names.join(',')}`];
+  for (let f = 0; f < N; f++) {
+    const t = take.timestamps[f];
+    const mins = Math.floor(t / 60);
+    const secs = Math.floor(t % 60);
+    const frm = Math.floor((t - Math.floor(t)) * fps);
+    const tc = `00:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}:${String(frm).padStart(2, '0')}`;
+    const vals = new Array(E);
+    const off = f * E;
+    for (let k = 0; k < E; k++) vals[k] = take.expressions[off + k].toFixed(4);
+    lines.push(`${f},${t.toFixed(4)},${tc},${vals.join(',')}`);
+  }
+
+  const text = lines.join('\n') + '\n';
+  return {
+    blob: new Blob([text], { type: 'text/csv;charset=utf-8' }),
+    text,
+  };
+}
+
+// ============================================================================
+// 5. Trimmed Voice .WAV
+// ============================================================================
+export function buildTakeWAV(rawTake) {
+  const take = getTrimmedTakeData(rawTake);
+  if (!take.hasAudio || !take.audioWav) return null;
+  return {
+    blob: new Blob([take.audioWav], { type: 'audio/wav' }),
+    bytes: new Uint8Array(take.audioWav),
+  };
+}
+
+// ============================================================================
+// 6. Blender Auto-Import Helper Script (drops .glb + synced .wav on timeline)
+// ============================================================================
+function buildBlenderImportScript(slug, fps, frameCount, hasAudio) {
+  return `"""
+Diva GNM Base Mesh — Blender Auto-Import Script
+Open Blender -> Scripting -> Open this file -> Run Script.
+Loads the animated rigged GLB (body + facial shape keys) and places the
+frame-synced WAV voice track at Frame 1 with Audio Scrubbing enabled.
+"""
+import os
+import bpy
+
+base_dir = os.path.dirname(os.path.abspath(__file__))
+glb_path = os.path.join(base_dir, "${slug}.glb")
+wav_path = os.path.join(base_dir, "${slug}.wav")
+
+scene = bpy.context.scene
+scene.render.fps = ${fps}
+scene.frame_start = 1
+scene.frame_end = ${Math.max(2, frameCount)}
+scene.sync_mode = 'AUDIO_SYNC'
+scene.use_audio_scrub = True
+
+if os.path.exists(glb_path):
+    bpy.ops.import_scene.gltf(filepath=glb_path)
+
+if ${hasAudio ? 'True' : 'False'} and os.path.exists(wav_path):
+    if not scene.sequence_editor:
+        scene.sequence_editor_create()
+    scene.sequence_editor.sequences.new_sound(
+        name="${slug}_voice",
+        filepath=wav_path,
+        channel=1,
+        frame_start=1,
+    )
+
+print("Loaded Diva GNM take: ${slug}")
+`;
+}
+
+// ============================================================================
+// 7. Complete Studio Take .ZIP Bundle
+// ============================================================================
+export function buildTakeZipBundle(solver, exprPack, state, rawTake) {
+  const slug = safeSlug(rawTake.name);
+  const glb = buildAnimatedTakeGLB(solver, exprPack, state, rawTake);
+  const bvh = buildTakeBVH(solver, state, rawTake);
+  const gnmJson = buildTakeGNMJson(solver, exprPack, state, rawTake);
+  const csv = buildTakeFacialCSV(exprPack, rawTake);
+  const wav = buildTakeWAV(rawTake);
+  const pyScript = buildBlenderImportScript(
+    slug,
+    Math.max(24, Math.min(60, rawTake.fps || 30)),
+    glb.frameCount,
+    Boolean(wav)
+  );
+
+  const files = {
+    [`${slug}/${slug}.glb`]: glb.bytes,
+    [`${slug}/${slug}.bvh`]: strToU8(bvh.text),
+    [`${slug}/${slug}_gnm.json`]: strToU8(gnmJson.text),
+    [`${slug}/${slug}_face.csv`]: strToU8(csv.text),
+    [`${slug}/import_take_blender.py`]: strToU8(pyScript),
+  };
+  if (wav) {
+    files[`${slug}/${slug}.wav`] = wav.bytes;
+  }
+
+  const zipped = zipSync(files, { level: 6 });
+  return {
+    blob: new Blob([zipped], { type: 'application/zip' }),
+    bytes: zipped,
+    filename: `${slug}_take_bundle.zip`,
+    fileList: Object.keys(files),
+  };
+}

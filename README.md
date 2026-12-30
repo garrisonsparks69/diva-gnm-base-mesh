@@ -1,34 +1,18 @@
 # Diva GNM Base Mesh
 
-Mobile-first full-body 3D character base sculpt creator powered by [Google GNM Body v4](https://github.com/google/GNM) (Apache 2.0), designed for roughing out character proportions and silhouettes on your phone and exporting clean all-quad `.obj` meshes directly into Blender.
+Mobile-first full-body 3D character creator, touch sculptor, and browser motion capture + voice studio powered by [Google GNM Body v4](https://github.com/google/GNM) (Apache 2.0).
+
+**Live App:** https://garrisonsparks69.github.io/diva-gnm-base-mesh/
 
 ## Features
 
-- **Real-time GNM Body v4 in Mobile Browser:** Compact 8.41 MB gzipped binary pack (`120` identity modes: all `61` anatomical bone-scale modes + `61×61` skeletal PCA mapping, top `24` residual body modes, top `24` head/face modes, all `8` hand modes, and all `3` eyeball modes) with sub-`0.004 mm` numerical parity to `gnm_body.npz`.
-- **Blender-Ready Clean-Quad Export:**
-  - All-quad Wavefront `.obj` export (`37,000` full-mesh quads or `31,748` **Skin Shell Only** quads for clean Voxel Remesh / Multires).
-  - Exact Mari/OpenUSD **UDIM UVs (1001–1007)** and part groups (`skin`, `left_eye_interior`, `left_eye_exterior`, `right_eye_interior`, `right_eye_exterior`, `teeth_and_gums`, `tongue`).
-  - **Enforce X-Symmetry** using GNM's exact `mirror_indices` correspondence so Blender Sculpt X-Mirror works immediately across `X = 0`.
-  - **A-Pose / T-Pose** toggle via GNM's 88-joint swing-twist deformation rig.
-  - Native mobile **Share `.OBJ`** (AirDrop / Drive / Files) + **GNM `.JSON`** parameter export (full 352-dim identity vector compatible with `gnm_numpy.GNM`).
-- **Sculpting Viewport:** Procedural studio MatCaps (**Sculpt Clay**, **Blender Gray**, **Chalk**, **Silhouette**) + true **quad-edge wireframe** overlay.
-
-## Development
-
-```bash
-npm install
-npm run dev
-```
-
-To rebuild the mobile binary weights from Google's official `gnm_body.npz` (`huggingface.co/google/gnm-v4`):
-
-```bash
-python3 -m venv .venv
-.venv/bin/pip install numpy
-mkdir -p raw
-curl -L -o raw/gnm_body.npz https://huggingface.co/google/gnm-v4/resolve/main/v4_0/gnm_body.npz
-npm run pack
-```
+- **Hyper-Unreal, Mocap-Compatible Proportions:** 120 GNM identity modes (`61` granular bone lengths + `61×61` skeletal PCA + `24` body + `24` face + `8` hand + `3` eye) plus `15` joint-anchored regional anatomical controls (Head Scale, Neck Thickness, Shoulder Bulk, Chest/Waist/Hip/Glute, Limb Girths, Hand/Foot Scale) with **Unreal Range** (`±7.5σ` / `±2.2×`) and 6 stylized/bizarre archetypes.
+- **Mobile Touch 3D Sculpting & Symmetry:** Nomad-style touch controls (1 finger sculpts mesh, 1 finger on background or 2 fingers orbits/zooms), **Grab**, **Inflate**, **Clay**, and **Smooth** brushes in bind space, **Live X-Mirror**, one-tap **Symmetrize (Avg / L→R / R→L)**, and **Protect Eyes & Mouth Interior** for GNM facial mocap safety.
+- **In-Browser Motion Capture + Voice:** Lazy-loaded **MediaPipe Vision** (Pose + Face ARKit 52 + optional Hands) retargeted with adaptive 1-Euro smoothing onto GNM's 64-joint bone-aligned skeleton and **68 OpenXR facial blendshapes** (`2.04 MB` gzipped), plus **WebAudio 16-bit PCM `.wav` voice recording** with live VU meter and optional voice lip-sync jaw boost.
+- **Take Manager (IndexedDB):** Slate & auto-incrementing take numbers, `0s / 3s / 5s` countdown, timeline scrubbing with frame-synced audio playback, **Trim In / Out**, rename, `★` favorites, `#tags`, director notes, duplicate, and filter/search.
+- **Multi-Software Exports:**
+  - **Base Mesh:** All-quad Wavefront `.obj` (`37,000` canonical GNM quads or `31,748` Skin-only quads) with UDIM UVs (`1001–1007`) + GNM `.json` preset.
+  - **Mocap Takes:** Complete **Studio `.ZIP` Bundle** (or individual files): animated rigged **`.glb`** (custom sculpted character + 64-joint skinning + animated OpenXR facial morph targets for Blender/Unreal/Unity/Godot), **`.bvh`** (Blender/Maya/MotionBuilder), frame-synced trimmed **`.wav`** voice, **GNM Native `.json`** (`64×3` rotations + `68` OpenXR + `383` GNM PCA), **`.csv`** facial blendshapes, and `import_take_blender.py` (auto-imports `.glb` + drops synced `.wav` onto Blender's timeline).
 
 ## License & Attribution
 
