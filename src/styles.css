@@ -308,8 +308,12 @@ button {
 .vp-top-left {
   top: 10px;
   left: 10px;
-  right: 10px;
   flex-wrap: wrap;
+}
+
+.vp-top-right {
+  top: 10px;
+  right: 10px;
 }
 
 .vp-bottom-left {
@@ -320,6 +324,39 @@ button {
 .vp-bottom-right {
   bottom: 10px;
   right: 10px;
+}
+
+.vp-sculpt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.vp-sculpt-toggle[aria-pressed='true'] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.viewport-stage.sculpt-active {
+  box-shadow: inset 0 0 0 2px hsla(21, 74%, 56%, 0.45);
+}
+
+@media (max-width: 420px) {
+  .export-label {
+    display: none;
+  }
+  .primary-btn {
+    padding: 0 9px;
+  }
+  .icon-pill-btn {
+    padding: 0 7px;
+  }
+  .seg-btn {
+    min-width: 24px;
+    padding: 0 6px;
+  }
 }
 
 .vp-pill-group {
@@ -498,9 +535,149 @@ button {
   border-color: var(--border-strong);
 }
 
+.tool-btn[aria-pressed='true'] {
+  background: var(--accent-dim);
+  border-color: hsla(21, 74%, 56%, 0.45);
+  color: var(--accent-hover);
+}
+
 .tool-btn:disabled {
   opacity: 0.34;
   cursor: default;
+}
+
+/* Sculpt Tab Controls */
+.mode-switch-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 4px;
+  margin-bottom: 12px;
+}
+
+.mode-switch-btn {
+  height: 36px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.mode-switch-btn.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.brush-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.brush-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 10px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.brush-card.active {
+  background: var(--accent-dim);
+  border-color: hsla(21, 74%, 56%, 0.55);
+  color: var(--accent-hover);
+}
+
+.brush-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.brush-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.sym-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.sym-action-btn {
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: background 120ms ease, border-color 120ms ease, transform 80ms ease;
+}
+
+.sym-action-btn:hover {
+  border-color: var(--border-strong);
+}
+
+.sym-action-btn:active {
+  transform: scale(0.97);
+}
+
+.sculpt-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  line-height: 1.4;
+}
+
+.inline-toggle-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
+.inline-toggle-card:last-child {
+  margin-bottom: 0;
+}
+
+.danger-btn {
+  width: 100%;
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background: rgba(220, 76, 62, 0.14);
+  border: 1px solid rgba(220, 76, 62, 0.35);
+  color: #f38b82;
+  font-size: 12.5px;
+  font-weight: 600;
+  margin-top: 8px;
 }
 
 /* Category Tabs */

@@ -1,18 +1,35 @@
 /**
  * Blender-ready clean-quad Wavefront .OBJ exporter and GNM Body v4 JSON
- * parameter exporter, with mobile Web Share API + fallback download support.
+ * parameter + sculpt-delta exporter (preserving canonical 37,105-vertex order
+ * for GNM motion capture pipelines).
  */
 
 import { buildSolverInputs } from './controls.js';
+
+export function float32ToBase64(f32) {
+  const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+  let bin = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
+
+export function base64ToFloat32(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Float32Array(bytes.buffer);
+}
 
 /**
  * Generate a clean-quad Wavefront .OBJ Blob directly from the evaluated
  * GNM Body solver mesh.
  *
- * Coordinate system:
- *   GNM Body is Y-up, +Z forward, real-world meters (feet at Y=0).
- *   Blender's default Wavefront OBJ importer (Up: Y, Forward: -Z) imports this
- *   mesh standing upright on Z=0 facing Front View (-Y) at 1:1 meter scale.
+ * When skinOnly=false, vertices 1..37105 are written in EXACT canonical GNM
+ * vertex order so exported base meshes retain 1:1 correspondence with GNM Body
+ * motion capture rigs and blendshapes.
  */
 export function buildBlenderOBJ(solver, options = {}) {
   const {
@@ -21,7 +38,7 @@ export function buildBlenderOBJ(solver, options = {}) {
     includeGroups = true,
     pose = 'apose',
     symmetry = false,
-    characterName = 'gnm_sculpt',
+    characterName = 'diva_gnm_base',
   } = options;
 
   const verts = solver.vOut;
@@ -31,23 +48,33 @@ export function buildBlenderOBJ(solver, options = {}) {
   const quadUvIdx = solver.quadUvIndices;
   const numQuads = solver.numQuads;
 
-  // Determine active quads
   const activeQuads = [];
   for (let q = 0; q < numQuads; q++) {
     if (skinOnly && quadTiles[q] !== 0) continue;
     activeQuads.push(q);
   }
 
-  // Remap vertex and UV indices densely (avoids orphan vertices in skinOnly mode)
-  const vRemap = new Int32Array(solver.numVertices).fill(-1);
-  const usedVerts = [];
-  for (let i = 0; i < activeQuads.length; i++) {
-    const q4 = activeQuads[i] * 4;
-    for (let c = 0; c < 4; c++) {
-      const vi = quads[q4 + c];
-      if (vRemap[vi] === -1) {
-        usedVerts.push(vi);
-        vRemap[vi] = usedVerts.length; // 1-based OBJ index
+  let vRemap;
+  let usedVerts;
+  if (!skinOnly) {
+    // Preserve exact canonical GNM 0..37104 vertex ordering for mocap/blendshape transfer!
+    vRemap = new Int32Array(solver.numVertices);
+    usedVerts = new Array(solver.numVertices);
+    for (let i = 0; i < solver.numVertices; i++) {
+      usedVerts[i] = i;
+      vRemap[i] = i + 1;
+    }
+  } else {
+    vRemap = new Int32Array(solver.numVertices).fill(-1);
+    usedVerts = [];
+    for (let i = 0; i < activeQuads.length; i++) {
+      const q4 = activeQuads[i] * 4;
+      for (let c = 0; c < 4; c++) {
+        const vi = quads[q4 + c];
+        if (vRemap[vi] === -1) {
+          usedVerts.push(vi);
+          vRemap[vi] = usedVerts.length;
+        }
       }
     }
   }
@@ -63,25 +90,24 @@ export function buildBlenderOBJ(solver, options = {}) {
         const ui = quadUvIdx[q4 + c];
         if (uvRemap[ui] === -1) {
           usedUvs.push(ui);
-          uvRemap[ui] = usedUvs.length; // 1-based OBJ index
+          uvRemap[ui] = usedUvs.length;
         }
       }
     }
   }
 
   const metrics = solver.computeMetrics();
-  const safeObjName = characterName.replace(/[^a-zA-Z0-9_-]/g, '_') || 'gnm_sculpt';
+  const safeObjName = characterName.replace(/[^a-zA-Z0-9_-]/g, '_') || 'diva_gnm_base';
 
   const chunks = [];
   chunks.push(
-    `# Google GNM Body v4 Base Sculpt Export\n` +
-    `# Vertices: ${usedVerts.length} | Quads: ${activeQuads.length} (all-quad topology)\n` +
+    `# Diva GNM Base Mesh — Google GNM Body v4 Export\n` +
+    `# Vertices: ${usedVerts.length} | Quads: ${activeQuads.length} (all-quad topology${skinOnly ? ', skin-only shell' : ', canonical GNM vertex order'})\n` +
     `# Height: ${metrics.heightM.toFixed(3)} m (${metrics.headsTall.toFixed(1)} heads) | Pose: ${pose.toUpperCase()} | X-Symmetry: ${symmetry ? 'ON' : 'OFF'}\n` +
     `# Blender Import: File -> Import -> Wavefront (.obj) with default Up=Y, Forward=-Z\n` +
     `o ${safeObjName}\n`
   );
 
-  // Write vertex positions in batches to keep memory pressure low on mobile
   const BATCH = 4096;
   for (let start = 0; start < usedVerts.length; start += BATCH) {
     const end = Math.min(start + BATCH, usedVerts.length);
@@ -94,7 +120,6 @@ export function buildBlenderOBJ(solver, options = {}) {
     chunks.push(lines.join('\n') + '\n');
   }
 
-  // Write UDIM UVs (tiles 1001..1007)
   if (includeUVs && usedUvs) {
     for (let start = 0; start < usedUvs.length; start += BATCH) {
       const end = Math.min(start + BATCH, usedUvs.length);
@@ -107,7 +132,6 @@ export function buildBlenderOBJ(solver, options = {}) {
     }
   }
 
-  // Group quads by UDIM part (skin, eyes, teeth, tongue) for easy hiding/masking in Blender
   const tileBuckets = new Map();
   for (let i = 0; i < activeQuads.length; i++) {
     const q = activeQuads[i];
@@ -170,15 +194,23 @@ export function buildBlenderOBJ(solver, options = {}) {
 }
 
 /**
- * Build a portable JSON parameter file containing both the UI slider state
- * (for reloading in this web app) and the full 352-dim GNM Body v4 identity
- * vector + 64x3 rotations for Google's Python gnm_numpy.GNM API.
+ * Build a portable GNM mocap-ready JSON parameter file containing:
+ * - reloadable app_state (sliders, pose, symmetry, unrealRange, sculpt deltas)
+ * - full 352-dim gnm_identity_352 vector
+ * - custom bind-space vertex offsets (from regional morphs + sculpting)
+ * - exact 64x3 custom bind-space joint positions for GNM mocap rigs
  */
-export function buildGNMParameterJSON(state, solver, characterName = 'gnm_sculpt') {
+export function buildGNMParameterJSON(state, solver, characterName = 'diva_gnm_base') {
   const { packedIdentity, rotationsBone } = buildSolverInputs(state, solver);
   const fullIdentity352 = solver.toFullIdentity352(packedIdentity);
   const rotations64x3 = [];
+  const bindJoints64x3 = [];
   for (let j = 0; j < solver.numControlJoints; j++) {
+    bindJoints64x3.push([
+      Number(solver.jBind[j * 3].toFixed(6)),
+      Number(solver.jBind[j * 3 + 1].toFixed(6)),
+      Number(solver.jBind[j * 3 + 2].toFixed(6)),
+    ]);
     if (rotationsBone) {
       rotations64x3.push([
         Number(rotationsBone[j * 3].toFixed(6)),
@@ -190,9 +222,10 @@ export function buildGNMParameterJSON(state, solver, characterName = 'gnm_sculpt
     }
   }
   const metrics = solver.computeMetrics();
+  const hasSculpt = solver.hasSculptDeltas();
 
   const payload = {
-    schema: 'gnm-body-sculpt-preset-v1',
+    schema: 'diva-gnm-base-mesh-preset-v2',
     model: 'google/gnm-v4',
     variant: 'body',
     name: characterName,
@@ -202,11 +235,14 @@ export function buildGNMParameterJSON(state, solver, characterName = 'gnm_sculpt
       heads_tall: Number(metrics.headsTall.toFixed(2)),
     },
     app_state: {
-      pose: state.pose,
+      pose: state.pose === 'mocap' ? 'apose' : state.pose,
       symmetry: state.symmetry,
+      unrealRange: state.unrealRange,
       sliders: state.sliders,
+      sculpt_deltas_f32_b64: hasSculpt ? float32ToBase64(solver.sculptDeltas) : null,
     },
     gnm_identity_352: fullIdentity352,
+    gnm_bind_joints_64x3: bindJoints64x3,
     gnm_rotations_bone_aligned_64x3: rotations64x3,
   };
 
@@ -238,7 +274,6 @@ export async function shareOrDownloadFile(blob, filename, { preferShare = false 
       return 'shared';
     } catch (err) {
       if (err && err.name === 'AbortError') return 'cancelled';
-      // Fall through to direct download
     }
   }
 

@@ -2,9 +2,11 @@
  * Pure-JS exact forward-pass solver for Google GNM Body v4.
  *
  * Evaluates 120 quantized identity modes (61 bone-scale + 24 residual body +
- * 24 face + 8 hand + 3 eyes), exact 61x61 skeletal PCA mapping, bone-aligned
- * 64-joint forward kinematics, 88-joint swing-twist deformation rig, and
- * exact K=5 sparse LBS. Supports optional exact X-symmetry via mirror_indices.
+ * 24 face + 8 hand + 3 eyes), exact 61x61 skeletal PCA mapping, joint-anchored
+ * regional anatomical proportions (mocap-compatible), bind-space sculpting
+ * brushes (Grab, Inflate, Clay, Smooth) with quad-adjacency smoothing, exact
+ * X-mirror & L->R / R->L / Avg symmetrize, bone-aligned 64-joint forward
+ * kinematics, and the 88-joint swing-twist K=5 sparse LBS rig.
  */
 
 const MAGIC = 0x424d4e47; // 'GNMB' little-endian
@@ -111,7 +113,7 @@ export async function loadGNMModel(url, onProgress) {
     buffer = await gunzipBuffer(rawBuffer);
   }
 
-  if (onProgress) onProgress(0.96, 'Initializing 37k-quad solver...');
+  if (onProgress) onProgress(0.96, 'Initializing 37k-quad solver & sculpt engine...');
   return new GNMBodySolver(buffer);
 }
 
@@ -181,7 +183,7 @@ export class GNMBodySolver {
       this.sparseWeights[i] = this.sparseWeightsU16[i] * invU16;
     }
 
-    // Build identity component descriptors (zero-copy views into Int16Array deltas)
+    // Build identity component descriptors
     this.identityMeta = header.identityMeta;
     this.identityNameToPackedIdx = Object.create(null);
     this.identityComps = new Array(this.numIdentity);
@@ -217,7 +219,7 @@ export class GNMBodySolver {
       }
     }
 
-    // Derive render triangles (exact same signed volume & winding as original triangles)
+    // Derive render triangles
     this.triangles = new Uint32Array(this.numQuads * 6);
     for (let q = 0; q < this.numQuads; q++) {
       const q4 = q * 4;
@@ -234,8 +236,18 @@ export class GNMBodySolver {
       this.triangles[t6 + 5] = d;
     }
 
-    // Derive deduplicated quad-edge index buffer for true quad wireframe display
+    // Deduplicated quad-edge index buffer & quad 1-ring adjacency for Smooth brush
     this.quadEdgeIndices = this._buildQuadEdgeIndices();
+    const adj = this._buildVertexAdjacency();
+    this.adjOffsets = adj.offsets;
+    this.adjNeighbors = adj.neighbors;
+
+    // Precompute smooth anatomical region weights from GNM's 88-joint rig
+    this.regionWeights = this._buildAnatomicalRegionWeights();
+
+    // Persistent bind-space sculpt displacement layer (survives pose & slider edits)
+    this.sculptDeltas = new Float32Array(this.numVertices * 3);
+    this.hasPoseActive = false;
 
     // Working buffers
     this.vBind = new Float32Array(this.numVertices * 3);
@@ -253,7 +265,6 @@ export class GNMBodySolver {
   }
 
   _buildQuadEdgeIndices() {
-    // Only build edges for skin quads (tile 0) so internal mouth/eyes don't clutter wireframe
     const seen = new Set();
     const edges = [];
     for (let q = 0; q < this.numQuads; q++) {
@@ -279,6 +290,203 @@ export class GNMBodySolver {
     return new Uint32Array(edges);
   }
 
+  _buildVertexAdjacency() {
+    const V = this.numVertices;
+    const lists = new Array(V);
+    for (let i = 0; i < V; i++) lists[i] = [];
+
+    const addEdge = (a, b) => {
+      const la = lists[a];
+      if (!la.includes(b)) la.push(b);
+      const lb = lists[b];
+      if (!lb.includes(a)) lb.push(a);
+    };
+
+    for (let q = 0; q < this.numQuads; q++) {
+      const q4 = q * 4;
+      const v0 = this.quads[q4];
+      const v1 = this.quads[q4 + 1];
+      const v2 = this.quads[q4 + 2];
+      const v3 = this.quads[q4 + 3];
+      addEdge(v0, v1);
+      addEdge(v1, v2);
+      addEdge(v2, v3);
+      addEdge(v3, v0);
+    }
+
+    const offsets = new Int32Array(V + 1);
+    let total = 0;
+    for (let i = 0; i < V; i++) {
+      offsets[i] = total;
+      total += lists[i].length;
+    }
+    offsets[V] = total;
+    const neighbors = new Uint16Array(total);
+    let ptr = 0;
+    for (let i = 0; i < V; i++) {
+      const l = lists[i];
+      for (let j = 0; j < l.length; j++) neighbors[ptr++] = l[j];
+    }
+    return { offsets, neighbors };
+  }
+
+  /**
+   * Build smooth per-vertex regional weight tables directly from GNM's 88-joint
+   * LBS skinning weights. Because every deformation joint maps cleanly to a
+   * control joint via rigCtrlIdx, these weights give zero-seam anatomical falloff.
+   */
+  _buildAnatomicalRegionWeights() {
+    const V = this.numVertices;
+    const J = this.numControlJoints;
+    const jm = this.jointMap;
+
+    // Collect descendant sets for hierarchical uniform scaling (head, hands, feet)
+    const getDescendants = (rootName) => {
+      const set = new Set();
+      const rootIdx = jm[rootName];
+      if (rootIdx === undefined) return set;
+      set.add(rootIdx);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (let j = 0; j < J; j++) {
+          if (!set.has(j) && set.has(this.jointParents[j])) {
+            set.add(j);
+            changed = true;
+          }
+        }
+      }
+      return set;
+    };
+
+    const headSet = getDescendants('head');
+    const lHandSet = getDescendants('left_hand');
+    const rHandSet = getDescendants('right_hand');
+    const lFootSet = getDescendants('left_foot');
+    const rFootSet = getDescendants('right_foot');
+
+    const idNeck = jm['neck'];
+    const idSpine1 = jm['spine_1'];
+    const idSpine2 = jm['spine_2'];
+    const idSpine3 = jm['spine_3'];
+    const idHips = jm['hips'];
+    const idLSh = jm['left_shoulder'];
+    const idRSh = jm['right_shoulder'];
+    const idLArm = jm['left_arm'];
+    const idRArm = jm['right_arm'];
+    const idLElbow = jm['left_elbow'];
+    const idRElbow = jm['right_elbow'];
+    const idLLeg = jm['left_leg'];
+    const idRLeg = jm['right_leg'];
+    const idLKnee = jm['left_knee'];
+    const idRKnee = jm['right_knee'];
+
+    // Store sparse (indices, weights) for each region so evaluation is ~0.3 ms
+    const buckets = {
+      head: [],
+      neck: [],
+      chest: [],
+      waist: [],
+      hips: [],
+      lShoulder: [],
+      rShoulder: [],
+      lUpperArm: [],
+      rUpperArm: [],
+      lForearm: [],
+      rForearm: [],
+      lHand: [],
+      rHand: [],
+      lThigh: [],
+      rThigh: [],
+      lShin: [],
+      rShin: [],
+      lFoot: [],
+      rFoot: [],
+    };
+
+    const sj = this.sparseJoints;
+    const sw = this.sparseWeights;
+    const ctrl = this.rigCtrlIdx;
+
+    for (let v = 0; v < V; v++) {
+      let wHead = 0, wNeck = 0, wChest = 0, wWaist = 0, wHips = 0;
+      let wLSh = 0, wRSh = 0, wLUA = 0, wRUA = 0, wLFA = 0, wRFA = 0;
+      let wLH = 0, wRH = 0, wLTh = 0, wRTh = 0, wLShn = 0, wRShn = 0, wLF = 0, wRF = 0;
+
+      const v5 = v * 5;
+      for (let k = 0; k < 5; k++) {
+        const w = sw[v5 + k];
+        if (w <= 1e-4) break;
+        const c = ctrl[sj[v5 + k]];
+        if (headSet.has(c)) wHead += w;
+        if (c === idNeck) wNeck += w;
+        if (c === idSpine3 || c === idLSh || c === idRSh) wChest += w;
+        if (c === idSpine2) wChest += w * 0.35;
+        if (c === idSpine1 || c === idSpine2) wWaist += w;
+        if (c === idHips) wHips += w;
+        if (c === idLLeg || c === idRLeg) wHips += w * 0.32;
+        if (c === idLSh) wLSh += w;
+        if (c === idRSh) wRSh += w;
+        if (c === idLArm) { wLUA += w; wLSh += w * 0.35; }
+        if (c === idRArm) { wRUA += w; wRSh += w * 0.35; }
+        if (c === idLElbow) wLFA += w;
+        if (c === idRElbow) wRFA += w;
+        if (lHandSet.has(c)) wLH += w;
+        if (rHandSet.has(c)) wRH += w;
+        if (c === idLLeg) wLTh += w;
+        if (c === idRLeg) wRTh += w;
+        if (c === idLKnee) wLShn += w;
+        if (c === idRKnee) wRShn += w;
+        if (lFootSet.has(c)) wLF += w;
+        if (rFootSet.has(c)) wRF += w;
+      }
+
+      if (wHead > 0.01) buckets.head.push(v, Math.min(1, wHead));
+      if (wNeck > 0.01) buckets.neck.push(v, Math.min(1, wNeck));
+      if (wChest > 0.01) buckets.chest.push(v, Math.min(1, wChest));
+      if (wWaist > 0.01) buckets.waist.push(v, Math.min(1, wWaist));
+      if (wHips > 0.01) buckets.hips.push(v, Math.min(1, wHips));
+      if (wLSh > 0.01) buckets.lShoulder.push(v, Math.min(1, wLSh));
+      if (wRSh > 0.01) buckets.rShoulder.push(v, Math.min(1, wRSh));
+      if (wLUA > 0.01) buckets.lUpperArm.push(v, Math.min(1, wLUA));
+      if (wRUA > 0.01) buckets.rUpperArm.push(v, Math.min(1, wRUA));
+      if (wLFA > 0.01) buckets.lForearm.push(v, Math.min(1, wLFA));
+      if (wRFA > 0.01) buckets.rForearm.push(v, Math.min(1, wRFA));
+      if (wLH > 0.01) buckets.lHand.push(v, Math.min(1, wLH));
+      if (wRH > 0.01) buckets.rHand.push(v, Math.min(1, wRH));
+      if (wLTh > 0.01) buckets.lThigh.push(v, Math.min(1, wLTh));
+      if (wRTh > 0.01) buckets.rThigh.push(v, Math.min(1, wRTh));
+      if (wLShn > 0.01) buckets.lShin.push(v, Math.min(1, wLShn));
+      if (wRShn > 0.01) buckets.rShin.push(v, Math.min(1, wRShn));
+      if (wLF > 0.01) buckets.lFoot.push(v, Math.min(1, wLF));
+      if (wRF > 0.01) buckets.rFoot.push(v, Math.min(1, wRF));
+    }
+
+    const pack = (arr) => {
+      const n = arr.length / 2;
+      const idx = new Uint16Array(n);
+      const wts = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        idx[i] = arr[i * 2];
+        wts[i] = arr[i * 2 + 1];
+      }
+      return { idx, wts, count: n };
+    };
+
+    const result = {};
+    for (const [k, arr] of Object.entries(buckets)) {
+      result[k] = pack(arr);
+    }
+    result.jointSets = {
+      head: Array.from(headSet),
+      lHand: Array.from(lHandSet),
+      rHand: Array.from(rHandSet),
+      lFoot: Array.from(lFootSet),
+      rFoot: Array.from(rFootSet),
+    };
+    return result;
+  }
+
   /**
    * Project 61-dim skeletal PCA z-vector to 61 per-bone axial scale deltas
    * and add onto outSkel[0..60].
@@ -296,10 +504,158 @@ export class GNMBodySolver {
   }
 
   /**
-   * Evaluate 3D vertices for packed identity vector [numIdentity],
-   * optional bone-aligned rotations [64 * 3], and optional symmetry enforcement.
+   * Apply mocap-compatible regional anatomical proportion morphs in bind space.
+   * Uniform part scales (Head, Hands, Feet) also scale child joints around the
+   * pivot joint so GNM facial & hand mocap pivots remain aligned.
    */
-  evaluate(packedIdentity, rotationsBone = null, enforceSymmetry = false) {
+  _applyRegionalDeforms(regions) {
+    if (!regions) return;
+    const vb = this.vBind;
+    const jb = this.jBind;
+    const jm = this.jointMap;
+    const rw = this.regionWeights;
+
+    // Helper: uniform scale of region + child joints around pivot joint
+    const scaleAroundJoint = (region, childJoints, pivotName, amount) => {
+      if (!amount) return;
+      const factor = Math.pow(2.0, amount * 0.65); // amount in [-2, +2] -> ~0.4x .. 2.46x
+      const dScale = factor - 1.0;
+      const pIdx = jm[pivotName] * 3;
+      const px = jb[pIdx], py = jb[pIdx + 1], pz = jb[pIdx + 2];
+      const { idx, wts, count } = region;
+      for (let i = 0; i < count; i++) {
+        const v3 = idx[i] * 3;
+        const s = dScale * wts[i];
+        vb[v3]     += (vb[v3] - px) * s;
+        vb[v3 + 1] += (vb[v3 + 1] - py) * s;
+        vb[v3 + 2] += (vb[v3 + 2] - pz) * s;
+      }
+      for (let i = 0; i < childJoints.length; i++) {
+        const j3 = childJoints[i] * 3;
+        if (j3 === pIdx) continue;
+        jb[j3]     = px + (jb[j3] - px) * factor;
+        jb[j3 + 1] = py + (jb[j3 + 1] - py) * factor;
+        jb[j3 + 2] = pz + (jb[j3 + 2] - pz) * factor;
+      }
+    };
+
+    // Helper: radial scale perpendicular to a bone segment (a -> b)
+    const scaleBoneRadial = (region, jAName, jBName, amount) => {
+      if (!amount) return;
+      const dScale = Math.pow(2.0, amount * 0.6) - 1.0;
+      const a3 = jm[jAName] * 3;
+      const b3 = jm[jBName] * 3;
+      const ax = jb[a3], ay = jb[a3 + 1], az = jb[a3 + 2];
+      let dx = jb[b3] - ax, dy = jb[b3 + 1] - ay, dz = jb[b3 + 2] - az;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      dx /= len; dy /= len; dz /= len;
+
+      const { idx, wts, count } = region;
+      for (let i = 0; i < count; i++) {
+        const v3 = idx[i] * 3;
+        const rx = vb[v3] - ax, ry = vb[v3 + 1] - ay, rz = vb[v3 + 2] - az;
+        const proj = rx * dx + ry * dy + rz * dz;
+        const px = rx - proj * dx;
+        const py = ry - proj * dy;
+        const pz = rz - proj * dz;
+        const s = dScale * wts[i];
+        vb[v3]     += px * s;
+        vb[v3 + 1] += py * s;
+        vb[v3 + 2] += pz * s;
+      }
+    };
+
+    // Helper: independent X/Z torso cross-section scale around joint center
+    const scaleTorsoXZ = (region, pivotName, amtX, amtZ, frontBias = 0) => {
+      if (!amtX && !amtZ) return;
+      const sx = amtX ? Math.pow(2.0, amtX * 0.55) - 1.0 : 0;
+      const sz = amtZ ? Math.pow(2.0, amtZ * 0.55) - 1.0 : 0;
+      const p3 = jm[pivotName] * 3;
+      const px = jb[p3], pz = jb[p3 + 2];
+      const { idx, wts, count } = region;
+      for (let i = 0; i < count; i++) {
+        const v3 = idx[i] * 3;
+        const w = wts[i];
+        if (sx !== 0) {
+          vb[v3] += (vb[v3] - px) * (sx * w);
+        }
+        if (sz !== 0) {
+          const dz = vb[v3 + 2] - pz;
+          let zWeight = w;
+          // Optional front/back directional bias (e.g. chest front vs glutes rear)
+          if (frontBias > 0) {
+            zWeight *= dz > 0 ? 1.25 : 0.35;
+          } else if (frontBias < 0) {
+            zWeight *= dz < 0 ? 1.35 : 0.25;
+          }
+          vb[v3 + 2] += dz * (sz * zWeight);
+        }
+      }
+    };
+
+    // 1. Torso cross-sections
+    scaleTorsoXZ(rw.chest, 'spine_3', regions.reg_chest_w || 0, regions.reg_chest_d || 0, 1);
+    scaleTorsoXZ(rw.waist, 'spine_2', regions.reg_waist_w || 0, regions.reg_waist_d || 0, 0);
+    scaleTorsoXZ(rw.hips, 'hips', regions.reg_hip_w || 0, regions.reg_glute_d || 0, -1);
+
+    // 2. Shoulder / Deltoid bulk (radial around shoulder->arm)
+    if (regions.reg_shoulder_bulk) {
+      scaleBoneRadial(rw.lShoulder, 'left_shoulder', 'left_arm', regions.reg_shoulder_bulk);
+      scaleBoneRadial(rw.rShoulder, 'right_shoulder', 'right_arm', regions.reg_shoulder_bulk);
+    }
+
+    // 3. Neck & Limb Girths
+    if (regions.reg_neck_thick) {
+      scaleBoneRadial(rw.neck, 'neck', 'head', regions.reg_neck_thick);
+    }
+    if (regions.reg_uarm_girth) {
+      scaleBoneRadial(rw.lUpperArm, 'left_arm', 'left_elbow', regions.reg_uarm_girth);
+      scaleBoneRadial(rw.rUpperArm, 'right_arm', 'right_elbow', regions.reg_uarm_girth);
+    }
+    if (regions.reg_farm_girth) {
+      scaleBoneRadial(rw.lForearm, 'left_elbow', 'left_hand', regions.reg_farm_girth);
+      scaleBoneRadial(rw.rForearm, 'right_elbow', 'right_hand', regions.reg_farm_girth);
+    }
+    if (regions.reg_thigh_girth) {
+      scaleBoneRadial(rw.lThigh, 'left_leg', 'left_knee', regions.reg_thigh_girth);
+      scaleBoneRadial(rw.rThigh, 'right_leg', 'right_knee', regions.reg_thigh_girth);
+    }
+    if (regions.reg_shin_girth) {
+      scaleBoneRadial(rw.lShin, 'left_knee', 'left_foot', regions.reg_shin_girth);
+      scaleBoneRadial(rw.rShin, 'right_knee', 'right_foot', regions.reg_shin_girth);
+    }
+
+    // 4. Uniform joint-aligned part scales (Head, Hands, Feet)
+    if (regions.reg_head_scale) {
+      scaleAroundJoint(rw.head, rw.jointSets.head, 'head', regions.reg_head_scale);
+    }
+    if (regions.reg_hand_scale) {
+      scaleAroundJoint(rw.lHand, rw.jointSets.lHand, 'left_hand', regions.reg_hand_scale);
+      scaleAroundJoint(rw.rHand, rw.jointSets.rHand, 'right_hand', regions.reg_hand_scale);
+    }
+    if (regions.reg_foot_scale) {
+      scaleAroundJoint(rw.lFoot, rw.jointSets.lFoot, 'left_foot', regions.reg_foot_scale);
+      scaleAroundJoint(rw.rFoot, rw.jointSets.rFoot, 'right_foot', regions.reg_foot_scale);
+    }
+
+    // Re-plant feet at Y = 0 if foot scale or extreme proportions shifted ground contact
+    let minY = Infinity;
+    for (let i = 0; i < this.numVertices; i++) {
+      const y = vb[i * 3 + 1];
+      if (y < minY) minY = y;
+    }
+    if (Math.abs(minY) > 1e-4 && Number.isFinite(minY)) {
+      for (let i = 0; i < this.numVertices; i++) vb[i * 3 + 1] -= minY;
+      for (let j = 0; j < this.numControlJoints; j++) jb[j * 3 + 1] -= minY;
+    }
+  }
+
+  /**
+   * Evaluate 3D vertices for packed identity vector [numIdentity],
+   * optional regional anatomical proportions, optional bone-aligned rotations
+   * [64 * 3], and optional symmetry mode.
+   */
+  evaluate(packedIdentity, rotationsBone = null, enforceSymmetry = false, regions = null) {
     const V = this.numVertices;
     const J = this.numControlJoints;
     const D = this.numDeformationJoints;
@@ -344,8 +700,21 @@ export class GNMBodySolver {
       }
     }
 
+    // Apply mocap-compatible regional proportions
+    if (regions) {
+      this._applyRegionalDeforms(regions);
+    }
+
+    // Add persistent bind-space sculpt displacements
+    const sd = this.sculptDeltas;
+    const vb = this.vBind;
+    const len3 = V * 3;
+    for (let i = 0; i < len3; i++) {
+      vb[i] += sd[i];
+    }
+
     if (enforceSymmetry) {
-      this._symmetrizeInPlace(this.vBind);
+      this._symmetrizeInPlace(this.vBind, 'avg');
     }
 
     let hasPose = false;
@@ -357,6 +726,7 @@ export class GNMBodySolver {
         }
       }
     }
+    this.hasPoseActive = hasPose;
 
     if (!hasPose) {
       this.vOut.set(this.vBind);
@@ -428,7 +798,6 @@ export class GNMBodySolver {
     const sw = this.sparseWeights;
     const rigR = this.rigR;
     const skinT = this.skinT;
-    const vb = this.vBind;
     const vo = this.vOut;
     for (let v = 0; v < V; v++) {
       const v3 = v * 3;
@@ -450,16 +819,273 @@ export class GNMBodySolver {
     }
 
     if (enforceSymmetry) {
-      this._symmetrizeInPlace(vo);
+      this._symmetrizeInPlace(vo, 'avg');
     }
 
     return vo;
   }
 
-  _symmetrizeInPlace(verts) {
+  /**
+   * Transform a posed-space displacement (dx, dy, dz) at vertex v back into
+   * bind-space using the transpose of vertex v's blended LBS rotation matrix.
+   */
+  _poseDeltaToBindDelta(v, dx, dy, dz, out) {
+    if (!this.hasPoseActive) {
+      out[0] = dx; out[1] = dy; out[2] = dz;
+      return;
+    }
+    const v5 = v * 5;
+    const sj = this.sparseJoints;
+    const sw = this.sparseWeights;
+    const rigR = this.rigR;
+    let r00 = 0, r01 = 0, r02 = 0;
+    let r10 = 0, r11 = 0, r12 = 0;
+    let r20 = 0, r21 = 0, r22 = 0;
+    for (let k = 0; k < 5; k++) {
+      const w = sw[v5 + k];
+      if (w === 0) break;
+      const d9 = sj[v5 + k] * 9;
+      r00 += w * rigR[d9];     r01 += w * rigR[d9 + 1]; r02 += w * rigR[d9 + 2];
+      r10 += w * rigR[d9 + 3]; r11 += w * rigR[d9 + 4]; r12 += w * rigR[d9 + 5];
+      r20 += w * rigR[d9 + 6]; r21 += w * rigR[d9 + 7]; r22 += w * rigR[d9 + 8];
+    }
+    // Transpose multiply (R^T * d)
+    out[0] = r00 * dx + r10 * dy + r20 * dz;
+    out[1] = r01 * dx + r11 * dy + r21 * dz;
+    out[2] = r02 * dx + r12 * dy + r22 * dz;
+  }
+
+  /**
+   * Capture initial vertex weights for a Grab brush stroke so dragging pulls
+   * a coherent clay region smoothly without re-querying radius mid-drag.
+   */
+  beginGrabStroke(hitPoint, radius, mirrorX = true, protectEyesMouth = true) {
+    const captureSide = (cx, cy, cz) => {
+      const r2 = radius * radius;
+      const invR2 = 1.0 / Math.max(r2, 1e-8);
+      const v = this.vOut;
+      const vp = this.vertPart;
+      const idx = [];
+      const wts = [];
+      for (let i = 0; i < this.numVertices; i++) {
+        if (protectEyesMouth && vp[i] !== 0) continue;
+        const i3 = i * 3;
+        const dx = v[i3] - cx;
+        const dy = v[i3 + 1] - cy;
+        const dz = v[i3 + 2] - cz;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= r2) continue;
+        const t = 1.0 - d2 * invR2;
+        idx.push(i);
+        wts.push(t * t);
+      }
+      return { idx: new Uint16Array(idx), wts: new Float32Array(wts) };
+    };
+
+    const primary = captureSide(hitPoint[0], hitPoint[1], hitPoint[2]);
+    let mirrored = null;
+    if (mirrorX) {
+      mirrored = captureSide(-hitPoint[0], hitPoint[1], hitPoint[2]);
+    }
+    return { primary, mirrored };
+  }
+
+  applyGrabDelta(grabData, dragDelta, strength = 1.0) {
+    if (!grabData) return false;
+    const sd = this.sculptDeltas;
+    const tmp = [0, 0, 0];
+    let touched = false;
+
+    const applySide = (side, dx, dy, dz) => {
+      const { idx, wts } = side;
+      for (let i = 0; i < idx.length; i++) {
+        const vi = idx[i];
+        const w = wts[i] * strength;
+        this._poseDeltaToBindDelta(vi, dx * w, dy * w, dz * w, tmp);
+        const v3 = vi * 3;
+        sd[v3]     += tmp[0];
+        sd[v3 + 1] += tmp[1];
+        sd[v3 + 2] += tmp[2];
+        touched = true;
+      }
+    };
+
+    applySide(grabData.primary, dragDelta[0], dragDelta[1], dragDelta[2]);
+    if (grabData.mirrored) {
+      applySide(grabData.mirrored, -dragDelta[0], dragDelta[1], dragDelta[2]);
+    }
+    return touched;
+  }
+
+  /**
+   * Apply a surface-based sculpt brush stamp ('inflate' | 'clay' | 'smooth').
+   */
+  applyBrushStamp({
+    brush,
+    hitPoint,
+    hitNormal,
+    radius = 0.08,
+    strength = 0.5,
+    invert = false,
+    mirrorX = true,
+    protectEyesMouth = true,
+  }) {
+    const applyOneSide = (cx, cy, cz, nx, ny, nz) => {
+      const r2 = radius * radius;
+      const invR2 = 1.0 / Math.max(r2, 1e-8);
+      const v = this.vOut;
+      const n = this.vNorm;
+      const vp = this.vertPart;
+      const sd = this.sculptDeltas;
+      const sign = invert ? -1.0 : 1.0;
+      const tmp = [0, 0, 0];
+      let touched = false;
+
+      if (brush === 'smooth') {
+        const offsets = this.adjOffsets;
+        const neighbors = this.adjNeighbors;
+        const vb = this.vBind;
+        const factor = Math.min(0.85, strength * 0.65);
+        const updates = [];
+
+        for (let i = 0; i < this.numVertices; i++) {
+          if (protectEyesMouth && vp[i] !== 0) continue;
+          const i3 = i * 3;
+          const dx = v[i3] - cx;
+          const dy = v[i3 + 1] - cy;
+          const dz = v[i3 + 2] - cz;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 >= r2) continue;
+          const t = 1.0 - d2 * invR2;
+          const w = t * t * factor;
+
+          const start = offsets[i];
+          const end = offsets[i + 1];
+          const deg = end - start;
+          if (deg === 0) continue;
+
+          // Smooth total bind-space surface (smooths both raw sculpt & rough creases)
+          let ax = 0, ay = 0, az = 0;
+          for (let e = start; e < end; e++) {
+            const nb3 = neighbors[e] * 3;
+            ax += vb[nb3];
+            ay += vb[nb3 + 1];
+            az += vb[nb3 + 2];
+          }
+          const invDeg = 1.0 / deg;
+          updates.push(
+            i,
+            (ax * invDeg - vb[i3]) * w,
+            (ay * invDeg - vb[i3 + 1]) * w,
+            (az * invDeg - vb[i3 + 2]) * w
+          );
+        }
+
+        for (let u = 0; u < updates.length; u += 4) {
+          const i3 = updates[u] * 3;
+          sd[i3]     += updates[u + 1];
+          sd[i3 + 1] += updates[u + 2];
+          sd[i3 + 2] += updates[u + 3];
+          touched = true;
+        }
+        return touched;
+      }
+
+      // Inflate (per-vertex normal) or Clay (average hit plane normal)
+      const amp = radius * 0.11 * strength * sign;
+      for (let i = 0; i < this.numVertices; i++) {
+        if (protectEyesMouth && vp[i] !== 0) continue;
+        const i3 = i * 3;
+        const dx = v[i3] - cx;
+        const dy = v[i3 + 1] - cy;
+        const dz = v[i3 + 2] - cz;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= r2) continue;
+        const t = 1.0 - d2 * invR2;
+        const falloff = t * t * amp;
+
+        let dirX, dirY, dirZ;
+        if (brush === 'inflate') {
+          dirX = n[i3];
+          dirY = n[i3 + 1];
+          dirZ = n[i3 + 2];
+        } else {
+          // Clay brush: push along hit normal blended slightly with vertex normal
+          dirX = nx * 0.78 + n[i3] * 0.22;
+          dirY = ny * 0.78 + n[i3 + 1] * 0.22;
+          dirZ = nz * 0.78 + n[i3 + 2] * 0.22;
+        }
+
+        this._poseDeltaToBindDelta(i, dirX * falloff, dirY * falloff, dirZ * falloff, tmp);
+        sd[i3]     += tmp[0];
+        sd[i3 + 1] += tmp[1];
+        sd[i3 + 2] += tmp[2];
+        touched = true;
+      }
+      return touched;
+    };
+
+    const a = applyOneSide(
+      hitPoint[0], hitPoint[1], hitPoint[2],
+      hitNormal[0], hitNormal[1], hitNormal[2]
+    );
+    let b = false;
+    if (mirrorX) {
+      // Avoid double-stamping if cursor is almost on X=0 plane; blend smoothly
+      if (Math.abs(hitPoint[0]) > 0.004) {
+        b = applyOneSide(
+          -hitPoint[0], hitPoint[1], hitPoint[2],
+          -hitNormal[0], hitNormal[1], hitNormal[2]
+        );
+      } else {
+        // Snap centerline sculpt deltas cleanly symmetric
+        this.symmetrizeSculptDeltas('avg');
+      }
+    }
+    return a || b;
+  }
+
+  /**
+   * Symmetrize the persistent sculpt displacement layer across X = 0 using
+   * GNM's exact mirror_indices correspondence.
+   *   'avg': average both sides
+   *   'l2r': copy anatomical Left (+X) -> Right (-X)
+   *   'r2l': copy anatomical Right (-X) -> Left (+X)
+   */
+  symmetrizeSculptDeltas(mode = 'avg') {
+    this._symmetrizeInPlace(this.sculptDeltas, mode, this.templateVertices);
+  }
+
+  hasSculptDeltas() {
+    const sd = this.sculptDeltas;
+    for (let i = 0; i < sd.length; i++) {
+      if (Math.abs(sd[i]) > 1e-6) return true;
+    }
+    return false;
+  }
+
+  clearSculptDeltas() {
+    this.sculptDeltas.fill(0);
+  }
+
+  cloneSculptDeltas() {
+    return new Float32Array(this.sculptDeltas);
+  }
+
+  restoreSculptDeltas(arr) {
+    if (arr && arr.length === this.sculptDeltas.length) {
+      this.sculptDeltas.set(arr);
+    } else {
+      this.sculptDeltas.fill(0);
+    }
+  }
+
+  _symmetrizeInPlace(verts, mode = 'avg', refPositions = null) {
     const mir = this.mirrorIndices;
     const tmp = this.vSymTmp;
+    const ref = refPositions || verts;
     const V = this.numVertices;
+
     for (let i = 0; i < V; i++) {
       const m = mir[i];
       const i3 = i * 3;
@@ -467,8 +1093,32 @@ export class GNMBodySolver {
         tmp[i3] = 0;
         tmp[i3 + 1] = verts[i3 + 1];
         tmp[i3 + 2] = verts[i3 + 2];
+        continue;
+      }
+      const m3 = m * 3;
+      if (mode === 'l2r') {
+        // Anatomical Left is +X; copy +X side onto -X side
+        if (ref[i3] >= 0) {
+          tmp[i3] = verts[i3];
+          tmp[i3 + 1] = verts[i3 + 1];
+          tmp[i3 + 2] = verts[i3 + 2];
+        } else {
+          tmp[i3] = -verts[m3];
+          tmp[i3 + 1] = verts[m3 + 1];
+          tmp[i3 + 2] = verts[m3 + 2];
+        }
+      } else if (mode === 'r2l') {
+        // Anatomical Right is -X; copy -X side onto +X side
+        if (ref[i3] <= 0) {
+          tmp[i3] = verts[i3];
+          tmp[i3 + 1] = verts[i3 + 1];
+          tmp[i3 + 2] = verts[i3 + 2];
+        } else {
+          tmp[i3] = -verts[m3];
+          tmp[i3 + 1] = verts[m3 + 1];
+          tmp[i3 + 2] = verts[m3 + 2];
+        }
       } else {
-        const m3 = m * 3;
         tmp[i3]     = 0.5 * (verts[i3] - verts[m3]);
         tmp[i3 + 1] = 0.5 * (verts[i3 + 1] + verts[m3 + 1]);
         tmp[i3 + 2] = 0.5 * (verts[i3 + 2] + verts[m3 + 2]);
@@ -512,10 +1162,6 @@ export class GNMBodySolver {
     return n;
   }
 
-  /**
-   * Expand packed 120-dim identity vector into the full 352-dim GNM Body v4 vector
-   * compatible with Google's Python gnm_numpy.GNM(identity=...).
-   */
   toFullIdentity352(packedIdentity) {
     const full = new Array(this.fullIdentityDim).fill(0);
     for (let k = 0; k < this.numIdentity; k++) {
@@ -525,10 +1171,6 @@ export class GNMBodySolver {
     return full;
   }
 
-  /**
-   * Live sculpt proportions: height (m), head height (m), heads-tall ratio,
-   * shoulder width (m), hip width (m).
-   */
   computeMetrics() {
     const v = this.vOut;
     let minY = Infinity, maxY = -Infinity;
@@ -539,24 +1181,27 @@ export class GNMBodySolver {
     }
     const heightM = maxY - minY;
 
-    // Estimate chin-to-crown head height using front-facing head vertices
     const faceMask = this.regionMasks.face;
     const headJIdx = this.jointMap['head'];
     const headY = this.jBind[headJIdx * 3 + 1];
     const headZ = this.jBind[headJIdx * 3 + 2];
-    const chinFloor = headY - 0.075;
-    let headMinY = Infinity, headMaxY = -Infinity;
+    let headMaxY = -Infinity;
+    for (let i = 0; i < faceMask.length; i++) {
+      const y = v[faceMask[i] * 3 + 1];
+      if (y > headMaxY) headMaxY = y;
+    }
+    const crownAboveJoint = Math.max(0.08, headMaxY - headY);
+    const chinFloor = headY - crownAboveJoint * 0.34;
+    let headMinY = Infinity;
     for (let i = 0; i < faceMask.length; i++) {
       const v3 = faceMask[i] * 3;
       const y = v[v3 + 1];
       const z = v[v3 + 2];
-      if (y > headMaxY) headMaxY = y;
       if (y > chinFloor && z > headZ + 0.03 && y < headMinY) headMinY = y;
     }
-    const headH = Number.isFinite(headMinY) ? Math.max(0.16, headMaxY - headMinY) : 0.225;
+    const headH = Number.isFinite(headMinY) ? Math.max(0.10, headMaxY - headMinY) : crownAboveJoint * 1.3;
     const headsTall = heightM / headH;
 
-    // Joint-based shoulder & hip span
     const lArm = this.jointMap['left_arm'] * 3;
     const rArm = this.jointMap['right_arm'] * 3;
     const lLeg = this.jointMap['left_leg'] * 3;

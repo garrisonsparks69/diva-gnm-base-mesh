@@ -1,7 +1,9 @@
 /**
- * GNM Sculpt — Main application controller.
- * Wires the GNM Body v4 solver, Three.js MatCap viewport, mobile-first sculpt
- * controls, undo/redo history, localStorage character slots, and Blender OBJ/JSON export.
+ * Diva GNM Base Mesh — Main application controller.
+ * Wires Google GNM Body v4 solver, joint-anchored hyper-unreal proportions,
+ * Nomad-style touch 3D sculpting, live X-mirror + L->R/R->L/Avg symmetrize,
+ * live 88-joint mocap articulation test, unified Undo/Redo, local saves,
+ * and canonical Blender quad OBJ / GNM JSON export.
  */
 
 import { loadGNMModel } from './gnm/solver.js';
@@ -11,29 +13,40 @@ import {
   BONE_GROUPS,
   EYE_MODE_HINTS,
   HAND_MODE_HINTS,
+  REGION_GROUPS,
   SKEL_PCA_COUNT,
   SKEL_PCA_HINTS,
   buildSolverInputs,
   cloneState,
   createEmptyState,
+  getSliderBounds,
   randomizeState,
 } from './gnm/controls.js';
 import {
+  base64ToFloat32,
   buildBlenderOBJ,
   buildGNMParameterJSON,
   canNativeShareFiles,
+  float32ToBase64,
   shareOrDownloadFile,
 } from './gnm/exporter.js';
 import { SculptViewport } from './viewport/scene.js';
 
 const MODEL_URL = './assets/gnm_body_sculpt.bin.gz';
-const AUTOSAVE_KEY = 'gnm_sculpt_autosave_v1';
-const SLOTS_KEY = 'gnm_sculpt_slots_v1';
+const AUTOSAVE_KEY = 'diva_gnm_autosave_v2';
+const SLOTS_KEY = 'diva_gnm_slots_v2';
 const ANGLES = [
   { id: 'front', label: 'Front' },
   { id: 'threeQuarter', label: '3/4' },
   { id: 'side', label: 'Side' },
   { id: 'back', label: 'Back' },
+];
+
+const BRUSHES = [
+  { id: 'grab', name: 'Grab', sub: 'Silhouette' },
+  { id: 'inflate', name: 'Inflate', sub: 'Volume' },
+  { id: 'clay', name: 'Clay', sub: 'Build/Carve' },
+  { id: 'smooth', name: 'Smooth', sub: 'Relax' },
 ];
 
 let solver = null;
@@ -44,13 +57,24 @@ let activeArchetype = 'neutral';
 let randomStrength = 1.0;
 let angleIndex = 0;
 
-// Undo / Redo stacks
+// Sculpt UI configuration (mirrorX synced with state.symmetry)
+const sculptTool = {
+  enabled: false,
+  brush: 'grab',
+  radius: 0.09,
+  strength: 0.65,
+  invert: false,
+  protectEyesMouth: true,
+};
+
+// Unified Undo / Redo stacks ({ state, sculptDeltas })
 const undoStack = [];
 const redoStack = [];
-const MAX_HISTORY = 40;
+const MAX_HISTORY = 30;
 let dragStartSnapshot = null;
+let strokeStartSnapshot = null;
+let mocapStartSec = 0;
 
-// Live slider DOM registry so Undo/Reset/Randomize updates active tab in-place
 const sliderRegistry = new Map();
 
 // DOM refs
@@ -64,8 +88,11 @@ const elDrawer = document.getElementById('sculpt-drawer');
 const elDrawerBody = document.getElementById('drawer-body');
 const elBtnPoseA = document.getElementById('btn-pose-apose');
 const elBtnPoseT = document.getElementById('btn-pose-tpose');
+const elBtnPoseMocap = document.getElementById('btn-pose-mocap');
 const elBtnSym = document.getElementById('btn-symmetry');
 const elBtnWire = document.getElementById('btn-wireframe');
+const elBtnVpSculpt = document.getElementById('btn-vp-sculpt');
+const elBtnUnreal = document.getElementById('btn-unreal-toggle');
 const elBtnUndo = document.getElementById('btn-undo');
 const elBtnRedo = document.getElementById('btn-redo');
 const elAngleLabel = document.getElementById('angle-label');
@@ -97,6 +124,18 @@ function showToast(msg) {
   }, 2400);
 }
 
+function captureSnapshot() {
+  return {
+    state: cloneState(state),
+    sculptDeltas: solver ? solver.cloneSculptDeltas() : null,
+  };
+}
+
+function restoreSnapshot(snap) {
+  state = cloneState(snap.state);
+  if (solver) solver.restoreSculptDeltas(snap.sculptDeltas);
+}
+
 function pushUndo(snapshot) {
   undoStack.push(snapshot);
   if (undoStack.length > MAX_HISTORY) undoStack.shift();
@@ -111,9 +150,17 @@ function updateHistoryButtons() {
 
 function saveAutosave() {
   try {
-    localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(state));
+    const compact = {
+      pose: state.pose === 'mocap' ? 'apose' : state.pose,
+      symmetry: state.symmetry,
+      unrealRange: state.unrealRange,
+      sliders: state.sliders,
+      sculpt_deltas_f32_b64:
+        solver && solver.hasSculptDeltas() ? float32ToBase64(solver.sculptDeltas) : null,
+    };
+    localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(compact));
   } catch {
-    // Ignore storage quota / private mode errors
+    // Ignore quota errors (e.g. private browsing)
   }
 }
 
@@ -124,9 +171,13 @@ function loadAutosave() {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed.sliders === 'object') {
       return {
-        pose: parsed.pose === 'tpose' ? 'tpose' : 'apose',
-        symmetry: Boolean(parsed.symmetry),
-        sliders: parsed.sliders || {},
+        state: {
+          pose: parsed.pose === 'tpose' ? 'tpose' : 'apose',
+          symmetry: parsed.symmetry !== undefined ? Boolean(parsed.symmetry) : true,
+          unrealRange: parsed.unrealRange !== undefined ? Boolean(parsed.unrealRange) : true,
+          sliders: parsed.sliders || {},
+        },
+        sculptB64: parsed.sculpt_deltas_f32_b64 || null,
       };
     }
   } catch {
@@ -135,39 +186,105 @@ function loadAutosave() {
   return null;
 }
 
-function evaluateAndRender() {
+function syncSculptModeUI() {
+  const active = sculptTool.enabled && state.pose !== 'mocap';
+  elBtnVpSculpt.setAttribute('aria-pressed', String(active));
+  elStage.classList.toggle('sculpt-active', active);
+  if (viewport) {
+    viewport.setSculptEnabled(active);
+    viewport.setSculptConfig({
+      brush: sculptTool.brush,
+      radius: sculptTool.radius,
+      strength: sculptTool.strength,
+      invert: sculptTool.invert,
+      mirrorX: state.symmetry,
+      protectEyesMouth: sculptTool.protectEyesMouth,
+    });
+  }
+  if (activeTab === 'sculpt') {
+    const modeBtns = elDrawerBody.querySelectorAll('[data-sculpt-mode]');
+    modeBtns.forEach((b) => {
+      const isSculptBtn = b.dataset.sculptMode === 'sculpt';
+      b.classList.toggle('active', isSculptBtn ? active : !active);
+    });
+    const symToggle = elDrawerBody.querySelector('#sculpt-opt-mirror');
+    if (symToggle) symToggle.checked = state.symmetry;
+  }
+}
+
+function setSculptEnabled(enabled, announce = false) {
+  if (enabled && state.pose === 'mocap') {
+    state.pose = 'apose';
+    updateMocapLoop();
+    evaluateAndRender();
+  }
+  sculptTool.enabled = Boolean(enabled);
+  syncSculptModeUI();
+  if (announce) {
+    showToast(
+      sculptTool.enabled
+        ? 'Sculpt ON — drag mesh to sculpt, background or 2 fingers to orbit'
+        : 'Orbit mode'
+    );
+  }
+}
+
+function updateMocapLoop() {
+  if (!viewport) return;
+  if (state.pose === 'mocap') {
+    mocapStartSec = performance.now() * 0.001;
+    viewport.setFrameCallback((nowSec) => {
+      if (!solver || state.pose !== 'mocap') return;
+      const elapsed = nowSec - mocapStartSec;
+      const { packedIdentity, regions, rotationsBone } = buildSolverInputs(state, solver, elapsed);
+      // Do not enforce symmetric post-pass during asymmetric walk/wave mocap playback!
+      solver.evaluate(packedIdentity, rotationsBone, false, regions);
+      viewport.updateGeometry();
+    });
+  } else {
+    viewport.setFrameCallback(null);
+  }
+  syncSculptModeUI();
+}
+
+function evaluateAndRender(persist = true) {
   if (!solver || !viewport) return;
-  const { packedIdentity, rotationsBone } = buildSolverInputs(state, solver);
-  solver.evaluate(packedIdentity, rotationsBone, state.symmetry);
+  const elapsed = state.pose === 'mocap' ? performance.now() * 0.001 - mocapStartSec : 0;
+  const { packedIdentity, regions, rotationsBone } = buildSolverInputs(state, solver, elapsed);
+  const symFlag = state.pose === 'mocap' ? false : state.symmetry;
+  solver.evaluate(packedIdentity, rotationsBone, symFlag, regions);
   viewport.updateGeometry();
 
   const m = solver.computeMetrics();
   elMetrics.textContent = `${Math.round(m.heightCm)} cm · ${m.headsTall.toFixed(1)}h`;
 
-  // Sync top bar pose & symmetry state
   elBtnPoseA.classList.toggle('active', state.pose === 'apose');
   elBtnPoseT.classList.toggle('active', state.pose === 'tpose');
+  elBtnPoseMocap.classList.toggle('active', state.pose === 'mocap');
   elBtnSym.setAttribute('aria-pressed', String(state.symmetry));
+  elBtnUnreal.setAttribute('aria-pressed', String(state.unrealRange));
   elOptExportSym.checked = state.symmetry;
 
-  saveAutosave();
+  syncSculptModeUI();
+  if (persist) saveAutosave();
 }
 
-function formatSigma(v) {
+function formatSliderVal(v, unit = 'σ') {
   const num = Number(v) || 0;
-  if (Math.abs(num) < 0.005) return '0.00σ';
-  return `${num > 0 ? '+' : ''}${num.toFixed(2)}σ`;
+  if (Math.abs(num) < 0.005) return `0.00${unit}`;
+  return `${num > 0 ? '+' : ''}${num.toFixed(2)}${unit}`;
 }
 
 function updateSliderVisual(key, value) {
   const entry = sliderRegistry.get(key);
   if (!entry) return;
-  const { input, valEl, fillEl, min, max } = entry;
-  input.value = String(value);
-  valEl.textContent = formatSigma(value);
+  const { input, valEl, fillEl, min, max, unit } = entry;
+  const clamped = Math.max(min, Math.min(max, value));
+  input.value = String(clamped);
+  valEl.textContent = formatSliderVal(value, unit);
   valEl.classList.toggle('nonzero', Math.abs(value) >= 0.01);
 
-  const pct = ((value - min) / (max - min)) * 100;
+  const pct = ((clamped - min) / (max - min)) * 100;
   const zeroPct = ((0 - min) / (max - min)) * 100;
   const left = Math.min(pct, zeroPct);
   const width = Math.abs(pct - zeroPct);
@@ -181,8 +298,11 @@ function syncVisibleSliders() {
   }
 }
 
-function createSliderControl({ key, label, code = '', min = -3, max = 3, step = 0.05 }) {
+function createSliderControl({ key, label, code = '', type = 'pca', step = 0.05 }) {
+  const { min, max } = getSliderBounds(type, state.unrealRange);
+  const unit = type === 'region' ? '×' : 'σ';
   const val = state.sliders[key] || 0;
+
   const row = document.createElement('div');
   row.className = 'slider-row';
 
@@ -210,7 +330,7 @@ function createSliderControl({ key, label, code = '', min = -3, max = 3, step = 
   valBtn.title = 'Tap to reset slider to 0';
   valBtn.addEventListener('click', () => {
     if ((state.sliders[key] || 0) === 0) return;
-    pushUndo(cloneState(state));
+    pushUndo(captureSnapshot());
     delete state.sliders[key];
     activeArchetype = null;
     updateSliderVisual(key, 0);
@@ -239,11 +359,11 @@ function createSliderControl({ key, label, code = '', min = -3, max = 3, step = 
   input.min = String(min);
   input.max = String(max);
   input.step = String(step);
-  input.value = String(val);
+  input.value = String(Math.max(min, Math.min(max, val)));
   input.setAttribute('aria-label', label);
 
   input.addEventListener('pointerdown', () => {
-    dragStartSnapshot = cloneState(state);
+    dragStartSnapshot = captureSnapshot();
   });
 
   input.addEventListener('input', () => {
@@ -255,14 +375,15 @@ function createSliderControl({ key, label, code = '', min = -3, max = 3, step = 
     }
     activeArchetype = null;
     updateSliderVisual(key, v);
-    evaluateAndRender();
+    evaluateAndRender(false);
     syncArchetypeCards();
   });
 
   const commitDrag = () => {
     if (dragStartSnapshot) {
-      if (JSON.stringify(dragStartSnapshot.sliders) !== JSON.stringify(state.sliders)) {
+      if (JSON.stringify(dragStartSnapshot.state.sliders) !== JSON.stringify(state.sliders)) {
         pushUndo(dragStartSnapshot);
+        saveAutosave();
       }
       dragStartSnapshot = null;
     }
@@ -270,19 +391,16 @@ function createSliderControl({ key, label, code = '', min = -3, max = 3, step = 
   input.addEventListener('pointerup', commitDrag);
   input.addEventListener('change', commitDrag);
 
-  // Double-tap slider to snap to 0
   let lastTap = 0;
   input.addEventListener('touchend', () => {
     const now = performance.now();
-    if (now - lastTap < 280) {
-      if ((state.sliders[key] || 0) !== 0) {
-        pushUndo(cloneState(state));
-        delete state.sliders[key];
-        activeArchetype = null;
-        updateSliderVisual(key, 0);
-        evaluateAndRender();
-        syncArchetypeCards();
-      }
+    if (now - lastTap < 280 && (state.sliders[key] || 0) !== 0) {
+      pushUndo(captureSnapshot());
+      delete state.sliders[key];
+      activeArchetype = null;
+      updateSliderVisual(key, 0);
+      evaluateAndRender();
+      syncArchetypeCards();
     }
     lastTap = now;
   });
@@ -290,7 +408,7 @@ function createSliderControl({ key, label, code = '', min = -3, max = 3, step = 
   trackWrap.append(rail, centerTick, fill, input);
   row.append(meta, trackWrap);
 
-  sliderRegistry.set(key, { input, valEl: valBtn, fillEl: fill, min, max });
+  sliderRegistry.set(key, { input, valEl: valBtn, fillEl: fill, min, max, unit });
   updateSliderVisual(key, val);
   return row;
 }
@@ -301,7 +419,7 @@ function syncArchetypeCards() {
 }
 
 function clearSliderKeys(prefixOrList) {
-  pushUndo(cloneState(state));
+  pushUndo(captureSnapshot());
   if (Array.isArray(prefixOrList)) {
     for (const k of prefixOrList) delete state.sliders[k];
   } else {
@@ -320,19 +438,19 @@ function renderActiveTab() {
 
   if (activeTab === 'start') {
     renderStartTab();
-  } else if (activeTab === 'bones') {
-    renderBonesTab();
+  } else if (activeTab === 'props') {
+    renderPropsTab();
+  } else if (activeTab === 'sculpt') {
+    renderSculptTab();
   } else if (activeTab === 'body') {
     renderBodyTab();
   } else if (activeTab === 'head') {
     renderHeadTab();
-  } else if (activeTab === 'hands') {
-    renderHandsTab();
   }
 }
 
 function renderStartTab() {
-  // 1. Starting Archetypes
+  // 1. Hyper-Unreal & Realistic Starting Archetypes
   const archSec = document.createElement('div');
   archSec.className = 'panel-section';
   archSec.innerHTML = `<div class="section-head"><span class="section-title">Starting Archetypes</span></div>`;
@@ -346,12 +464,13 @@ function renderStartTab() {
     btn.dataset.preset = preset.id;
     btn.innerHTML = `<span class="archetype-name">${preset.name}</span><span class="archetype-tag">${preset.tag}</span>`;
     btn.addEventListener('click', () => {
-      pushUndo(cloneState(state));
+      pushUndo(captureSnapshot());
       state.sliders = { ...preset.values };
+      if (preset.unrealRange) state.unrealRange = true;
       activeArchetype = preset.id;
-      syncVisibleSliders();
-      syncArchetypeCards();
+      renderActiveTab();
       evaluateAndRender();
+      if (viewport) viewport.frameCamera('full', ANGLES[angleIndex].id);
       showToast(`Applied ${preset.name}`);
     });
     grid.appendChild(btn);
@@ -359,20 +478,21 @@ function renderStartTab() {
   archSec.appendChild(grid);
   elDrawerBody.appendChild(archSec);
 
-  // 2. Macro Silhouette Sliders (the 4 highest-impact sculpting controls)
+  // 2. Primary Silhouette Controls
   const macroSec = document.createElement('div');
   macroSec.className = 'panel-section';
   macroSec.innerHTML = `<div class="section-head"><span class="section-title">Primary Silhouette</span></div>`;
   macroSec.append(
-    createSliderControl({ key: 'spca_0', label: 'Overall Height', code: 'skel_pca_00', min: -3, max: 3 }),
-    createSliderControl({ key: 'body_0', label: 'Body Mass / Weight', code: 'body_000', min: -3, max: 3 }),
-    createSliderControl({ key: 'body_1', label: 'Torso & Hip Build', code: 'body_001', min: -3, max: 3 }),
-    createSliderControl({ key: 'bone_sh_width', label: 'Shoulder Width', code: 'skel_arm', min: -3, max: 3 }),
-    createSliderControl({ key: 'bone_hip_width', label: 'Hip Width', code: 'skel_leg', min: -3, max: 3 })
+    createSliderControl({ key: 'spca_0', label: 'Overall Height', code: 'skel_pca_00', type: 'pca' }),
+    createSliderControl({ key: 'reg_head_scale', label: 'Head Scale', code: 'joint-safe', type: 'region' }),
+    createSliderControl({ key: 'body_0', label: 'Body Mass / Weight', code: 'body_000', type: 'pca' }),
+    createSliderControl({ key: 'reg_waist_w', label: 'Waist Width', code: 'x-scale', type: 'region' }),
+    createSliderControl({ key: 'reg_hip_w', label: 'Hip / Pelvis Width', code: 'x-scale', type: 'region' }),
+    createSliderControl({ key: 'bone_sh_width', label: 'Shoulder Span', code: 'skel_arm', type: 'bone' })
   );
   elDrawerBody.appendChild(macroSec);
 
-  // 3. Smart Randomizer
+  // 3. Smart & Bizarre Randomizer
   const randSec = document.createElement('div');
   randSec.className = 'panel-section';
   randSec.innerHTML = `<div class="section-head"><span class="section-title">Explore Random Bases</span></div>`;
@@ -380,8 +500,8 @@ function renderStartTab() {
   const randGrid = document.createElement('div');
   randGrid.className = 'random-grid';
   [
-    ['all', 'All'],
-    ['proportions', 'Bones'],
+    ['bizarre', 'Bizarre'],
+    ['proportions', 'Props'],
     ['body', 'Body'],
     ['face', 'Head'],
   ].forEach(([scope, label]) => {
@@ -390,29 +510,27 @@ function renderStartTab() {
     b.className = 'rand-chip';
     b.textContent = label;
     b.addEventListener('click', () => {
-      pushUndo(cloneState(state));
+      pushUndo(captureSnapshot());
       state = randomizeState(state, scope, randomStrength, solver);
       activeArchetype = null;
-      syncVisibleSliders();
-      syncArchetypeCards();
+      renderActiveTab();
       evaluateAndRender();
     });
     randGrid.appendChild(b);
   });
   randSec.appendChild(randGrid);
 
-  // Variation strength slider
   const strRow = document.createElement('div');
   strRow.className = 'slider-row';
   strRow.innerHTML = `
     <div class="slider-meta">
-      <div class="slider-label-wrap"><span class="slider-label">Randomize Strength</span></div>
+      <div class="slider-label-wrap"><span class="slider-label">Randomize Intensity</span></div>
       <span id="rand-strength-val" class="slider-val">${randomStrength.toFixed(1)}×</span>
     </div>
     <div class="slider-track-wrap">
       <div class="slider-rail"></div>
-      <div id="rand-strength-fill" class="slider-fill" style="left:0%;width:${((randomStrength - 0.3) / 1.5) * 100}%"></div>
-      <input id="rand-strength-input" class="sculpt-range" type="range" min="0.3" max="1.8" step="0.1" value="${randomStrength}" aria-label="Randomize strength" />
+      <div id="rand-strength-fill" class="slider-fill" style="left:0%;width:${((randomStrength - 0.3) / 1.7) * 100}%"></div>
+      <input id="rand-strength-input" class="sculpt-range" type="range" min="0.3" max="2.0" step="0.1" value="${randomStrength}" aria-label="Randomize intensity" />
     </div>
   `;
   const strInput = strRow.querySelector('#rand-strength-input');
@@ -421,27 +539,30 @@ function renderStartTab() {
   strInput.addEventListener('input', () => {
     randomStrength = parseFloat(strInput.value);
     strVal.textContent = `${randomStrength.toFixed(1)}×`;
-    strFill.style.width = `${((randomStrength - 0.3) / 1.5) * 100}%`;
+    strFill.style.width = `${((randomStrength - 0.3) / 1.7) * 100}%`;
   });
   randSec.appendChild(strRow);
   elDrawerBody.appendChild(randSec);
 }
 
-function renderBonesTab() {
-  for (const group of BONE_GROUPS) {
+function renderPropsTab() {
+  // 1. Direct Joint-Anchored Regional Proportions (15 controls)
+  for (let gIdx = 0; gIdx < REGION_GROUPS.length; gIdx++) {
+    const group = REGION_GROUPS[gIdx];
     const sec = document.createElement('div');
     sec.className = 'panel-section';
     const head = document.createElement('div');
     head.className = 'section-head';
     head.innerHTML = `<span class="section-title">${group.section}</span>`;
 
-    if (group === BONE_GROUPS[0]) {
+    if (gIdx === 0) {
       const resetBtn = document.createElement('button');
       resetBtn.type = 'button';
       resetBtn.className = 'section-action';
-      resetBtn.textContent = 'Reset Bones';
+      resetBtn.textContent = 'Reset Props';
       resetBtn.addEventListener('click', () => {
         const keys = [
+          ...REGION_GROUPS.flatMap((g) => g.items.map((it) => it.key)),
           ...BONE_GROUPS.flatMap((g) => g.items.map((it) => it.key)),
           ...Array.from({ length: SKEL_PCA_COUNT }, (_, i) => `spca_${i}`),
         ];
@@ -456,15 +577,32 @@ function renderBonesTab() {
         createSliderControl({
           key: item.key,
           label: item.label,
-          min: item.min,
-          max: item.max,
+          code: item.code,
+          type: 'region',
         })
       );
     }
     elDrawerBody.appendChild(sec);
   }
 
-  // Collapsible Correlated Skeletal PCA modes
+  // 2. Granular Bone Lengths (all 61 GNM skel_* bones)
+  for (const group of BONE_GROUPS) {
+    const sec = document.createElement('div');
+    sec.className = 'panel-section';
+    sec.innerHTML = `<div class="section-head"><span class="section-title">${group.section}</span></div>`;
+    for (const item of group.items) {
+      sec.appendChild(
+        createSliderControl({
+          key: item.key,
+          label: item.label,
+          type: 'bone',
+        })
+      );
+    }
+    elDrawerBody.appendChild(sec);
+  }
+
+  // 3. Correlated Skeletal PCA (collapsible)
   const details = document.createElement('details');
   details.className = 'pca-details';
   details.innerHTML = `<summary>Correlated Skeleton PCA (${SKEL_PCA_COUNT})</summary>`;
@@ -475,12 +613,211 @@ function renderBonesTab() {
         key: `spca_${i}`,
         label: hint || `Skeletal Mode ${i + 1}`,
         code: `skel_pca_${String(i).padStart(2, '0')}`,
-        min: -3,
-        max: 3,
+        type: 'pca',
       })
     );
   }
   elDrawerBody.appendChild(details);
+}
+
+function renderSculptTab() {
+  // 1. Orbit / Sculpt Mode Switch
+  const modeRow = document.createElement('div');
+  modeRow.className = 'mode-switch-row';
+  modeRow.innerHTML = `
+    <button type="button" class="mode-switch-btn${!sculptTool.enabled ? ' active' : ''}" data-sculpt-mode="orbit">Orbit Camera</button>
+    <button type="button" class="mode-switch-btn${sculptTool.enabled ? ' active' : ''}" data-sculpt-mode="sculpt">Sculpt Mesh</button>
+  `;
+  modeRow.querySelectorAll('[data-sculpt-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setSculptEnabled(btn.dataset.sculptMode === 'sculpt', false);
+    });
+  });
+  elDrawerBody.appendChild(modeRow);
+
+  const hint = document.createElement('div');
+  hint.className = 'sculpt-hint';
+  hint.textContent =
+    'In Sculpt mode: drag directly on the character to sculpt, drag empty background (or use 2 fingers) to orbit & zoom. Strokes stay attached to the GNM mocap rig.';
+  elDrawerBody.appendChild(hint);
+
+  // 2. Brush Picker
+  const brushSec = document.createElement('div');
+  brushSec.className = 'panel-section';
+  brushSec.innerHTML = `<div class="section-head"><span class="section-title">Sculpt Brush</span></div>`;
+
+  const brushGrid = document.createElement('div');
+  brushGrid.className = 'brush-grid';
+  for (const b of BRUSHES) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = `brush-card${sculptTool.brush === b.id ? ' active' : ''}`;
+    card.dataset.brush = b.id;
+    card.innerHTML = `<span class="brush-name">${b.name}</span><span class="brush-sub">${b.sub}</span>`;
+    card.addEventListener('click', () => {
+      sculptTool.brush = b.id;
+      if (!sculptTool.enabled) setSculptEnabled(true, false);
+      brushGrid.querySelectorAll('.brush-card').forEach((c) => {
+        c.classList.toggle('active', c.dataset.brush === b.id);
+      });
+      syncSculptModeUI();
+    });
+    brushGrid.appendChild(card);
+  }
+  brushSec.appendChild(brushGrid);
+
+  // Invert (Add / Sub) toggle
+  const invCard = document.createElement('label');
+  invCard.className = 'inline-toggle-card';
+  invCard.innerHTML = `
+    <div>
+      <div class="toggle-title">Subtract / Carve (Invert Brush)</div>
+      <div class="toggle-desc">Push inward with Inflate or carve with Clay</div>
+    </div>
+    <input id="sculpt-opt-invert" type="checkbox" class="switch-input" ${sculptTool.invert ? 'checked' : ''} />
+  `;
+  invCard.querySelector('#sculpt-opt-invert').addEventListener('change', (e) => {
+    sculptTool.invert = e.target.checked;
+    syncSculptModeUI();
+  });
+  brushSec.appendChild(invCard);
+
+  // Brush Radius slider (2 cm .. 26 cm)
+  const radRow = document.createElement('div');
+  radRow.className = 'slider-row';
+  const radPct = ((sculptTool.radius - 0.02) / 0.24) * 100;
+  radRow.innerHTML = `
+    <div class="slider-meta">
+      <div class="slider-label-wrap"><span class="slider-label">Brush Size</span></div>
+      <span id="brush-rad-val" class="slider-val">${Math.round(sculptTool.radius * 100)} cm</span>
+    </div>
+    <div class="slider-track-wrap">
+      <div class="slider-rail"></div>
+      <div id="brush-rad-fill" class="slider-fill" style="left:0%;width:${radPct}%"></div>
+      <input id="brush-rad-input" class="sculpt-range" type="range" min="0.02" max="0.26" step="0.005" value="${sculptTool.radius}" aria-label="Brush size" />
+    </div>
+  `;
+  const radInput = radRow.querySelector('#brush-rad-input');
+  const radVal = radRow.querySelector('#brush-rad-val');
+  const radFill = radRow.querySelector('#brush-rad-fill');
+  radInput.addEventListener('input', () => {
+    sculptTool.radius = parseFloat(radInput.value);
+    radVal.textContent = `${Math.round(sculptTool.radius * 100)} cm`;
+    radFill.style.width = `${((sculptTool.radius - 0.02) / 0.24) * 100}%`;
+    syncSculptModeUI();
+  });
+  brushSec.appendChild(radRow);
+
+  // Brush Strength slider (10% .. 100%)
+  const strRow = document.createElement('div');
+  strRow.className = 'slider-row';
+  const strPct = ((sculptTool.strength - 0.1) / 0.9) * 100;
+  strRow.innerHTML = `
+    <div class="slider-meta">
+      <div class="slider-label-wrap"><span class="slider-label">Brush Strength</span></div>
+      <span id="brush-str-val" class="slider-val">${Math.round(sculptTool.strength * 100)}%</span>
+    </div>
+    <div class="slider-track-wrap">
+      <div class="slider-rail"></div>
+      <div id="brush-str-fill" class="slider-fill" style="left:0%;width:${strPct}%"></div>
+      <input id="brush-str-input" class="sculpt-range" type="range" min="0.1" max="1.0" step="0.05" value="${sculptTool.strength}" aria-label="Brush strength" />
+    </div>
+  `;
+  const strInput = strRow.querySelector('#brush-str-input');
+  const strVal = strRow.querySelector('#brush-str-val');
+  const strFill = strRow.querySelector('#brush-str-fill');
+  strInput.addEventListener('input', () => {
+    sculptTool.strength = parseFloat(strInput.value);
+    strVal.textContent = `${Math.round(sculptTool.strength * 100)}%`;
+    strFill.style.width = `${((sculptTool.strength - 0.1) / 0.9) * 100}%`;
+    syncSculptModeUI();
+  });
+  brushSec.appendChild(strRow);
+  elDrawerBody.appendChild(brushSec);
+
+  // 3. Symmetry & Symmetrize Actions
+  const symSec = document.createElement('div');
+  symSec.className = 'panel-section';
+  symSec.innerHTML = `<div class="section-head"><span class="section-title">Symmetry & Mirroring</span></div>`;
+
+  const mirCard = document.createElement('label');
+  mirCard.className = 'inline-toggle-card';
+  mirCard.innerHTML = `
+    <div>
+      <div class="toggle-title">Live X-Mirror Symmetry</div>
+      <div class="toggle-desc">Mirrors strokes & mesh cleanly across X = 0</div>
+    </div>
+    <input id="sculpt-opt-mirror" type="checkbox" class="switch-input" ${state.symmetry ? 'checked' : ''} />
+  `;
+  mirCard.querySelector('#sculpt-opt-mirror').addEventListener('change', (e) => {
+    pushUndo(captureSnapshot());
+    state.symmetry = e.target.checked;
+    evaluateAndRender();
+  });
+  symSec.appendChild(mirCard);
+
+  const symGrid = document.createElement('div');
+  symGrid.className = 'sym-actions-grid';
+  [
+    ['avg', 'Symmetrize Avg'],
+    ['l2r', 'Mirror L → R'],
+    ['r2l', 'Mirror R → L'],
+  ].forEach(([mode, lbl]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'sym-action-btn';
+    b.dataset.symAction = mode;
+    b.textContent = lbl;
+    b.addEventListener('click', () => {
+      if (!solver) return;
+      pushUndo(captureSnapshot());
+      solver.symmetrizeSculptDeltas(mode);
+      state.symmetry = true;
+      evaluateAndRender();
+      showToast(`Applied ${lbl}`);
+    });
+    symGrid.appendChild(b);
+  });
+  symSec.appendChild(symGrid);
+  elDrawerBody.appendChild(symSec);
+
+  // 4. Mocap Protection & Clear Sculpt
+  const safeSec = document.createElement('div');
+  safeSec.className = 'panel-section';
+  safeSec.innerHTML = `<div class="section-head"><span class="section-title">GNM Mocap Safety</span></div>`;
+
+  const protCard = document.createElement('label');
+  protCard.className = 'inline-toggle-card';
+  protCard.innerHTML = `
+    <div>
+      <div class="toggle-title">Protect Eyes & Mouth Interior</div>
+      <div class="toggle-desc">Keeps eyeballs, teeth & tongue aligned for GNM facial mocap</div>
+    </div>
+    <input id="sculpt-opt-protect" type="checkbox" class="switch-input" ${sculptTool.protectEyesMouth ? 'checked' : ''} />
+  `;
+  protCard.querySelector('#sculpt-opt-protect').addEventListener('change', (e) => {
+    sculptTool.protectEyesMouth = e.target.checked;
+    syncSculptModeUI();
+  });
+  safeSec.appendChild(protCard);
+
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.id = 'btn-clear-sculpt';
+  clearBtn.className = 'danger-btn';
+  clearBtn.textContent = 'Clear Sculpt Strokes (Keep Proportions)';
+  clearBtn.addEventListener('click', () => {
+    if (!solver || !solver.hasSculptDeltas()) {
+      showToast('No sculpt strokes to clear');
+      return;
+    }
+    pushUndo(captureSnapshot());
+    solver.clearSculptDeltas();
+    evaluateAndRender();
+    showToast('Cleared sculpt strokes');
+  });
+  safeSec.appendChild(clearBtn);
+  elDrawerBody.appendChild(safeSec);
 }
 
 function renderBodyTab() {
@@ -505,8 +842,7 @@ function renderBodyTab() {
         key: `body_${i}`,
         label: hint || `Body Shape ${i + 1}`,
         code: `body_${String(i).padStart(3, '0')}`,
-        min: -3,
-        max: 3,
+        type: 'pca',
       })
     );
   }
@@ -518,7 +854,7 @@ function renderHeadTab() {
   sec.className = 'panel-section';
   const head = document.createElement('div');
   head.className = 'section-head';
-  head.innerHTML = `<span class="section-title">Head & Craniofacial (${solver.counts.face} PCA)</span>`;
+  head.innerHTML = `<span class="section-title">Head & Face (${solver.counts.face} PCA)</span>`;
 
   const actions = document.createElement('div');
   actions.style.display = 'flex';
@@ -538,6 +874,7 @@ function renderHeadTab() {
     const keys = [
       ...Array.from({ length: solver.counts.face }, (_, i) => `face_${i}`),
       ...Array.from({ length: solver.counts.eyes }, (_, i) => `eyes_${i}`),
+      ...Array.from({ length: solver.counts.hand }, (_, i) => `hand_${i}`),
     ];
     clearSliderKeys(keys);
   });
@@ -552,14 +889,13 @@ function renderHeadTab() {
         key: `face_${i}`,
         label: `Face Shape ${i + 1}`,
         code: `face_${String(i).padStart(3, '0')}`,
-        min: -3,
-        max: 3,
+        type: 'pca',
       })
     );
   }
   elDrawerBody.appendChild(sec);
 
-  // Eyeball identity modes
+  // Eyeballs
   const eyeSec = document.createElement('div');
   eyeSec.className = 'panel-section';
   eyeSec.innerHTML = `<div class="section-head"><span class="section-title">Eyeballs (${solver.counts.eyes})</span></div>`;
@@ -569,53 +905,37 @@ function renderHeadTab() {
         key: `eyes_${i}`,
         label: EYE_MODE_HINTS[i] || `Eyes ${i + 1}`,
         code: `eyes_${String(i).padStart(3, '0')}`,
-        min: -3,
-        max: 3,
+        type: 'pca',
       })
     );
   }
   elDrawerBody.appendChild(eyeSec);
-}
 
-function renderHandsTab() {
-  const sec = document.createElement('div');
-  sec.className = 'panel-section';
-  const head = document.createElement('div');
-  head.className = 'section-head';
-  head.innerHTML = `<span class="section-title">Bilateral Hand Shape (${solver.counts.hand})</span>`;
-
-  const actions = document.createElement('div');
-  actions.style.display = 'flex';
-  actions.style.gap = '4px';
-
-  const frameBtn = document.createElement('button');
-  frameBtn.type = 'button';
-  frameBtn.className = 'section-action';
-  frameBtn.textContent = 'Frame Hand';
-  frameBtn.addEventListener('click', () => setCameraFrame('hand'));
-
-  const resetBtn = document.createElement('button');
-  resetBtn.type = 'button';
-  resetBtn.className = 'section-action';
-  resetBtn.textContent = 'Reset';
-  resetBtn.addEventListener('click', () => clearSliderKeys('hand_'));
-
-  actions.append(frameBtn, resetBtn);
-  head.appendChild(actions);
-  sec.appendChild(head);
+  // Hands (collapsible with quick Frame Hand chip)
+  const handSec = document.createElement('div');
+  handSec.className = 'panel-section';
+  const handHead = document.createElement('div');
+  handHead.className = 'section-head';
+  handHead.innerHTML = `<span class="section-title">Hands (${solver.counts.hand})</span>`;
+  const frameHandBtn = document.createElement('button');
+  frameHandBtn.type = 'button';
+  frameHandBtn.className = 'section-action';
+  frameHandBtn.textContent = 'Frame Hand';
+  frameHandBtn.addEventListener('click', () => setCameraFrame('hand'));
+  handHead.appendChild(frameHandBtn);
+  handSec.appendChild(handHead);
 
   for (let i = 0; i < solver.counts.hand; i++) {
-    sec.appendChild(
+    handSec.appendChild(
       createSliderControl({
         key: `hand_${i}`,
         label: HAND_MODE_HINTS[i] || `Hand Shape ${i + 1}`,
         code: `hand_${String(i).padStart(3, '0')}`,
-        min: -3,
-        max: 3,
+        type: 'pca',
       })
     );
   }
-  elDrawerBody.appendChild(sec);
+  elDrawerBody.appendChild(handSec);
 }
 
 function setCameraFrame(frame) {
@@ -641,6 +961,12 @@ function updateExportSummary() {
 }
 
 function openExportModal() {
+  // Pause live mocap playback to clean A-Pose when opening export
+  if (state.pose === 'mocap') {
+    state.pose = 'apose';
+    updateMocapLoop();
+    evaluateAndRender(false);
+  }
   elOptExportSym.checked = state.symmetry;
   elBtnShareObj.hidden = !canNativeShareFiles();
   updateExportSummary();
@@ -652,7 +978,6 @@ async function runObjExport(preferShare) {
   const baseName = (elExportFilename.value || 'diva_gnm_base').trim().replace(/\.obj$/i, '');
   const filename = `${baseName || 'diva_gnm_base'}.obj`;
 
-  // Ensure solver reflects latest symmetry toggle before exporting
   if (state.symmetry !== elOptExportSym.checked) {
     state.symmetry = elOptExportSym.checked;
     evaluateAndRender();
@@ -706,7 +1031,7 @@ function setSavedSlots(slots) {
   try {
     localStorage.setItem(SLOTS_KEY, JSON.stringify(slots));
   } catch {
-    showToast('Storage full on this browser');
+    showToast('Storage full — export as .JSON to back up');
   }
 }
 
@@ -722,14 +1047,21 @@ function renderSavedSlots() {
     item.className = 'save-item';
     const info = document.createElement('div');
     info.className = 'save-item-info';
+    const tag = slot.hasSculpt ? ' · Sculpted' : '';
     info.innerHTML = `
       <div class="save-item-name">${slot.name}</div>
-      <div class="save-item-meta">${slot.heightCm} cm · ${(slot.pose || 'apose').toUpperCase()} · ${slot.date}</div>
+      <div class="save-item-meta">${slot.heightCm} cm · ${(slot.pose || 'apose').toUpperCase()}${tag} · ${slot.date}</div>
     `;
     const loadSlot = () => {
-      pushUndo(cloneState(state));
+      pushUndo(captureSnapshot());
       state = cloneState(slot.state);
+      if (slot.sculptB64 && solver) {
+        solver.restoreSculptDeltas(base64ToFloat32(slot.sculptB64));
+      } else if (solver) {
+        solver.clearSculptDeltas();
+      }
       activeArchetype = null;
+      updateMocapLoop();
       renderActiveTab();
       evaluateAndRender();
       elSavesModal.hidden = true;
@@ -767,23 +1099,45 @@ function renderSavedSlots() {
 // Wire Static UI Events
 // ============================================================================
 function wireUIEvents() {
-  // Pose A / T
-  [elBtnPoseA, elBtnPoseT].forEach((btn) => {
+  // Pose A / T / Rig (Mocap Test)
+  [elBtnPoseA, elBtnPoseT, elBtnPoseMocap].forEach((btn) => {
     btn.addEventListener('click', () => {
       const pose = btn.dataset.pose;
       if (state.pose === pose) return;
-      pushUndo(cloneState(state));
+      if (pose !== 'mocap') pushUndo(captureSnapshot());
       state.pose = pose;
+      updateMocapLoop();
       evaluateAndRender();
+      if (pose === 'mocap') {
+        showToast('Playing GNM 88-joint mocap articulation test');
+      }
     });
   });
 
   // Symmetry toggle
   elBtnSym.addEventListener('click', () => {
-    pushUndo(cloneState(state));
+    pushUndo(captureSnapshot());
     state.symmetry = !state.symmetry;
     evaluateAndRender();
-    showToast(state.symmetry ? 'X-Symmetry ON (Blender Sculpt ready)' : 'X-Symmetry OFF (Raw GNM)');
+    showToast(state.symmetry ? 'X-Symmetry ON (Live mirror active)' : 'X-Symmetry OFF (Asymmetric mode)');
+  });
+
+  // Viewport quick Sculpt toggle
+  elBtnVpSculpt.addEventListener('click', () => {
+    setSculptEnabled(!sculptTool.enabled, true);
+  });
+
+  // Unreal range toggle
+  elBtnUnreal.addEventListener('click', () => {
+    state.unrealRange = !state.unrealRange;
+    elBtnUnreal.setAttribute('aria-pressed', String(state.unrealRange));
+    renderActiveTab();
+    saveAutosave();
+    showToast(
+      state.unrealRange
+        ? 'Unreal Range ON (±7.5σ bones, ±2.2× regions)'
+        : 'Standard Range (±3σ bones, ±1.2× regions)'
+    );
   });
 
   // Shading chips
@@ -824,7 +1178,6 @@ function wireUIEvents() {
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const tab = btn.dataset.tab;
-      // Expand drawer if user taps a tab while collapsed
       if (elDrawer.classList.contains('collapsed')) {
         elDrawer.classList.remove('collapsed');
       }
@@ -835,50 +1188,57 @@ function wireUIEvents() {
         b.classList.toggle('active', isAct);
         b.setAttribute('aria-selected', String(isAct));
       });
+      // Automatically engage Sculpt mode when opening Sculpt tab
+      if (tab === 'sculpt' && !sculptTool.enabled) {
+        setSculptEnabled(true, false);
+      }
       renderActiveTab();
     });
   });
 
-  // Undo / Redo / Quick Roll / Reset All
+  // Undo / Redo
   elBtnUndo.addEventListener('click', () => {
     if (undoStack.length === 0) return;
-    redoStack.push(cloneState(state));
-    state = undoStack.pop();
+    redoStack.push(captureSnapshot());
+    restoreSnapshot(undoStack.pop());
     activeArchetype = null;
     updateHistoryButtons();
-    syncVisibleSliders();
-    syncArchetypeCards();
+    updateMocapLoop();
+    renderActiveTab();
     evaluateAndRender();
   });
 
   elBtnRedo.addEventListener('click', () => {
     if (redoStack.length === 0) return;
-    undoStack.push(cloneState(state));
-    state = redoStack.pop();
+    undoStack.push(captureSnapshot());
+    restoreSnapshot(redoStack.pop());
     activeArchetype = null;
     updateHistoryButtons();
-    syncVisibleSliders();
-    syncArchetypeCards();
+    updateMocapLoop();
+    renderActiveTab();
     evaluateAndRender();
   });
 
+  // Quick Bizarre Roll
   document.getElementById('btn-quick-random').addEventListener('click', () => {
-    pushUndo(cloneState(state));
-    state = randomizeState(state, 'all', randomStrength, solver);
+    pushUndo(captureSnapshot());
+    state = randomizeState(state, 'bizarre', randomStrength, solver);
     activeArchetype = null;
-    syncVisibleSliders();
-    syncArchetypeCards();
+    renderActiveTab();
     evaluateAndRender();
   });
 
+  // Reset All
   document.getElementById('btn-reset-all').addEventListener('click', () => {
-    pushUndo(cloneState(state));
+    pushUndo(captureSnapshot());
     state = createEmptyState();
+    if (solver) solver.clearSculptDeltas();
     activeArchetype = 'neutral';
-    syncVisibleSliders();
-    syncArchetypeCards();
+    updateMocapLoop();
+    renderActiveTab();
     evaluateAndRender();
-    showToast('Reset to GNM neutral template');
+    if (viewport) viewport.frameCamera('full', ANGLES[angleIndex].id);
+    showToast('Reset proportions & sculpt strokes');
   });
 
   // Export modal
@@ -911,18 +1271,23 @@ function wireUIEvents() {
   });
   document.getElementById('btn-save-slot').addEventListener('click', () => {
     if (!solver) return;
-    const name = elSaveSlotName.value.trim() || `Base ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    const name =
+      elSaveSlotName.value.trim() ||
+      `Diva Base ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     const m = solver.computeMetrics();
+    const hasSculpt = solver.hasSculptDeltas();
     const slots = getSavedSlots();
     slots.unshift({
       id: `${Date.now()}`,
       name,
       heightCm: Math.round(m.heightCm),
-      pose: state.pose,
+      pose: state.pose === 'mocap' ? 'apose' : state.pose,
+      hasSculpt,
       date: new Date().toLocaleDateString(),
-      state: cloneState(state),
+      state: cloneState({ ...state, pose: state.pose === 'mocap' ? 'apose' : state.pose }),
+      sculptB64: hasSculpt ? float32ToBase64(solver.sculptDeltas) : null,
     });
-    setSavedSlots(slots.slice(0, 30));
+    setSavedSlots(slots.slice(0, 20));
     elSaveSlotName.value = '';
     renderSavedSlots();
     showToast(`Saved "${name}"`);
@@ -939,13 +1304,20 @@ function wireUIEvents() {
     try {
       const data = JSON.parse(await file.text());
       if (data && data.app_state && typeof data.app_state.sliders === 'object') {
-        pushUndo(cloneState(state));
+        pushUndo(captureSnapshot());
         state = {
           pose: data.app_state.pose === 'tpose' ? 'tpose' : 'apose',
-          symmetry: Boolean(data.app_state.symmetry),
+          symmetry: data.app_state.symmetry !== undefined ? Boolean(data.app_state.symmetry) : true,
+          unrealRange: data.app_state.unrealRange !== undefined ? Boolean(data.app_state.unrealRange) : true,
           sliders: { ...data.app_state.sliders },
         };
+        if (data.app_state.sculpt_deltas_f32_b64 && solver) {
+          solver.restoreSculptDeltas(base64ToFloat32(data.app_state.sculpt_deltas_f32_b64));
+        } else if (solver) {
+          solver.clearSculptDeltas();
+        }
         activeArchetype = null;
+        updateMocapLoop();
         renderActiveTab();
         evaluateAndRender();
         elSavesModal.hidden = true;
@@ -973,11 +1345,29 @@ async function init() {
 
     const restored = loadAutosave();
     if (restored) {
-      state = restored;
-      activeArchetype = Object.keys(state.sliders).length === 0 ? 'neutral' : null;
+      state = restored.state;
+      if (restored.sculptB64) {
+        solver.restoreSculptDeltas(base64ToFloat32(restored.sculptB64));
+      }
+      activeArchetype =
+        Object.keys(state.sliders).length === 0 && !solver.hasSculptDeltas() ? 'neutral' : null;
     }
 
     viewport = new SculptViewport(elCanvas, solver);
+    viewport.onStrokeStart = () => {
+      strokeStartSnapshot = captureSnapshot();
+    };
+    viewport.onMeshSculpted = () => {
+      evaluateAndRender(false);
+    };
+    viewport.onStrokeEnd = (modified) => {
+      if (modified && strokeStartSnapshot) {
+        pushUndo(strokeStartSnapshot);
+        saveAutosave();
+      }
+      strokeStartSnapshot = null;
+    };
+
     renderActiveTab();
     evaluateAndRender();
     viewport.frameCamera('full', 'front', true);
